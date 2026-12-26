@@ -21,7 +21,8 @@ class Dispatcher(TargetQueueMixin):
         self.entered = threading.Event()
         self.release = threading.Event()
         self._tx = TransmitArbiter(
-            lambda work: self._dispatch_arm_work(work, self.dispatch)
+            lambda work: self._dispatch_arm_work(work, self.dispatch),
+            monotonic=self._target_now,
         )
         self._tx.open(generation=1)
 

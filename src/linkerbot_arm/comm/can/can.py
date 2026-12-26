@@ -67,6 +67,7 @@ class CANMessageDispatcher(TargetQueueMixin, _TransportDispatcher):
         self._tx = TransmitArbiter(
             lambda work: self._dispatch_arm_work(work, self._dispatch_frame),
             fifo_capacity=self.SEND_QUEUE_SIZE,
+            monotonic=self._target_now,
         )
         try:
             super().__init__(

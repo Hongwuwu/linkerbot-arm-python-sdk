@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from linkerbot_arm import A7, H75, P7, PollingPlan, ValidationError
-from linkerbot_arm._transport import feedback_slots
+from linkerbot_arm._transport import feedback_slots, targets
 from linkerbot_arm.arm.a7.motor import A7Motor
 from linkerbot_arm.arm.common import ControlMode
 from linkerbot_arm.arm.h75.consts import BRAKE_JOINT_INDICES
@@ -19,6 +19,7 @@ from tests.test_motion_batches import QueuedDispatcher, make_arm
 class ManualScheduler:
     def __init__(self):
         self.tasks = {}
+        self.now = time.monotonic()
 
     def replace(self, owner, tasks):
         self.tasks[owner] = tasks
@@ -37,8 +38,10 @@ def arm_factory(monkeypatch):
     monkeypatch.setattr(H75Motor, "_read_register", lambda *args: bytes(7))
 
     def create(cls):
-        bus = QueuedDispatcher(capacity=64)
-        bus._arm_periodic_scheduler = scheduler = ManualScheduler()
+        # Use the same manual clock for query slots and queue admission.
+        scheduler = ManualScheduler()
+        bus = QueuedDispatcher(capacity=64, clock=lambda: scheduler.now)
+        bus._arm_periodic_scheduler = scheduler
         if cls is H75:
             arm = H75.__new__(H75)
             arm._brake_count = len(BRAKE_JOINT_INDICES)
@@ -66,7 +69,7 @@ def commands(bus, tasks):
     before = len(bus.sent)
     for task in tasks:
         pending = (
-            task.begin(lambda: None, time.monotonic())
+            task.begin(lambda: None, bus._target_now())
             if task.clocked
             else task.begin(lambda: None)
         )
@@ -128,11 +131,11 @@ def test_h75_reuses_current_only_when_joint_stream_covers_it(
 def test_sdk_control_and_query_frames_match_slot_budget(
     arm_factory, monkeypatch, cls, feedback_hz
 ):
-    clock = SimpleNamespace(now=time.monotonic() + 10.0)
-    monkeypatch.setattr(
-        feedback_slots, "time", SimpleNamespace(monotonic=lambda: clock.now)
-    )
     arm, bus, scheduler = arm_factory(cls)
+    # The remaining slot budget is calculated again at frame submission.
+    clock = SimpleNamespace(monotonic=bus._target_now)
+    monkeypatch.setattr(feedback_slots, "time", clock)
+    monkeypatch.setattr(targets, "time", clock)
     arm.start_polling(PollingPlan(joint_state_hz=feedback_hz))
     slots = bus._feedback_slots
     for motor in arm._motors:
@@ -149,7 +152,7 @@ def test_sdk_control_and_query_frames_match_slot_budget(
         task for tasks in scheduler.tasks.values() for task in tasks if task.clocked
     ]
     for cycle in range(3):
-        clock.now = epoch + cycle * 0.01 + interval - 0.00005
+        scheduler.now = epoch + cycle * 0.01 + interval - 0.00005
         before = len(bus.sent)
         arm.set_angles([0.1] * 7)
         target = bus._last_target_receipt
@@ -159,7 +162,7 @@ def test_sdk_control_and_query_frames_match_slot_budget(
             for task in tasks
             for i in range(cycle * rounds + 1, (cycle + 1) * rounds + 1)
         ):
-            clock.now = due + 1e-9
+            scheduler.now = due + 1e-9
             receipt = task.begin(lambda: None, due)
             bus._tx.drain()
             if receipt is not None:
