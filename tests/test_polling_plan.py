@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from linkerbot_arm import A7, H75, P7, PollingPlan, ValidationError
-from linkerbot_arm._transport import feedback_slots
+from linkerbot_arm._transport import feedback_slots, targets
 from linkerbot_arm.arm.a7.motor import A7Motor
 from linkerbot_arm.arm.common import ControlMode
 from linkerbot_arm.arm.h75.consts import BRAKE_JOINT_INDICES
@@ -132,9 +132,10 @@ def test_sdk_control_and_query_frames_match_slot_budget(
     arm_factory, monkeypatch, cls, feedback_hz
 ):
     arm, bus, scheduler = arm_factory(cls)
-    monkeypatch.setattr(
-        feedback_slots, "time", SimpleNamespace(monotonic=bus._target_now)
-    )
+    # The remaining slot budget is calculated again at frame submission.
+    clock = SimpleNamespace(monotonic=bus._target_now)
+    monkeypatch.setattr(feedback_slots, "time", clock)
+    monkeypatch.setattr(targets, "time", clock)
     arm.start_polling(PollingPlan(joint_state_hz=feedback_hz))
     slots = bus._feedback_slots
     for motor in arm._motors:
