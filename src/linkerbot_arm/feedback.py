@@ -6,9 +6,10 @@ They must never be interpreted as Unix timestamps or ROS clock timestamps.
 """
 
 import math
-import time
 from dataclasses import dataclass
 from typing import Literal
+
+from linkerbot_transport._native_tx import monotonic
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +73,7 @@ class ArmFeedback:
     def is_fresh(self, max_age_s: float, *, now: float | None = None) -> bool:
         """Check connection, completeness, finite values and all sample ages.
 
-        ``now``, when supplied, must use the same ``time.monotonic()`` clock.
+        ``now``, when supplied, must use the same host monotonic timeline.
         Repeated reads cannot refresh these timestamps. Check a new snapshot
         each time, so a close or bus error is observed as well as elapsed age.
         """
@@ -85,7 +86,7 @@ class ArmFeedback:
             raise ValueError("max_age_s must be a finite positive number")
         if not self.connected or not self.joints:
             return False
-        now = time.monotonic() if now is None else now
+        now = monotonic() if now is None else now
         if not math.isfinite(now):
             return False
         for joint in self.joints:

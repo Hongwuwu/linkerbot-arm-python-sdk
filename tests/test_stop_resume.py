@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import can
 import pytest
 from linkerbot_transport import SendReceipt, TransmitArbiter
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import A7, P7, A7lite, ControlMode, JointFeedback, StateError
 from linkerbot_arm._transport.targets import TargetQueueMixin
@@ -54,7 +55,7 @@ def arm_factory():
             arm._control_modes = [ControlMode.PP] * 7
         else:
             arm._control_mode = ControlMode.PP
-        stamp = time.monotonic()
+        stamp = monotonic()
         for m in arm._motors:
             m._feedback = JointFeedback(0.0, 0.0, 0.0, stamp, stamp, stamp)
             m._enabled = True
@@ -179,7 +180,7 @@ def test_failed_hold_does_not_disable_or_allow_old_heartbeat(arm_factory):
     assert arm._motion_timer._halted and not d._hold_ready
     assert not d.sent
 
-    stamp = time.monotonic()
+    stamp = monotonic()
     for motor in arm._motors:
         motor._feedback = JointFeedback(0.0, 0.0, 0.0, stamp, stamp, stamp)
     with pytest.raises(StateError, match="hold was not dispatched"):

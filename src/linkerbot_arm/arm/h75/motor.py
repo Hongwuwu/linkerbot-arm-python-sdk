@@ -16,6 +16,7 @@ from functools import partial
 
 import can
 from linkerbot_transport import DeviceStateError
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm._transport import protocol
 from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
@@ -398,7 +399,7 @@ class H75Motor(_MotorEnableFeedback):
 
     def _fresh_position(self, *, max_age_s: float, complete: bool) -> float:
         samples = self._motion_feedback.copy()
-        now = time.monotonic()
+        now = monotonic()
         fields = _MOTION_SENSORS if complete else (SensorType.POSITION,)
         for field in fields:
             sample = samples.get(field)
@@ -555,7 +556,7 @@ class H75Motor(_MotorEnableFeedback):
             return dispatcher._begin_scalar_state(self._id, command)
 
         ready = threading.Event()
-        after = time.monotonic()
+        after = monotonic()
 
         pending = relay.try_request(
             lambda: self._send(protocol.command(command)), ready.set
@@ -596,7 +597,7 @@ class H75Motor(_MotorEnableFeedback):
             self._enabled = enabled
             self._enable_pending = False
         else:
-            deadline = time.monotonic() + timeout_s
+            deadline = monotonic() + timeout_s
             try:
                 data, received = self._dispatcher._finish_scalar_state(read, timeout_s)
             except TimeoutError as error:
@@ -615,7 +616,7 @@ class H75Motor(_MotorEnableFeedback):
 
             sample = current()
             if sample is None:
-                sample = self._wait_status(max(0, deadline - time.monotonic()), current)
+                sample = self._wait_status(max(0, deadline - monotonic()), current)
             if sample is None or sample.enabled != enabled:
                 raise StateError(
                     f"{describe_motor(self._id)} has no confirmed post-stop feedback"
@@ -914,7 +915,7 @@ class H75Motor(_MotorEnableFeedback):
                 if self._stop_event.is_set():
                     return None
                 received = self._combined_received_at
-                if received is not None and time.monotonic() - received > (
+                if received is not None and monotonic() - received > (
                     _COMBINED_STALE_AFTER_S
                 ):
                     if not warned:

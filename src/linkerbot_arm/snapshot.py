@@ -6,7 +6,8 @@ import math
 import threading
 from dataclasses import dataclass
 from itertools import count
-from time import monotonic
+
+from linkerbot_transport._native_tx import monotonic
 
 from .exceptions import ValidationError
 

@@ -4,6 +4,7 @@ import time
 from enum import Enum
 
 import can
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm._transport import protocol
 from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
@@ -74,7 +75,7 @@ def _position_target(motor, angle, identifier, data):
 
 
 def _begin_drive_query(motor):
-    after = time.monotonic()
+    after = monotonic()
     previous = motor._drive_status
     dispatcher = motor._dispatcher
     if motor._lite_state is not None and motor._id << 8 in dispatcher._axis_indices:
@@ -88,14 +89,14 @@ def _begin_drive_query(motor):
 def _finish_drive_query(motor, query, timeout_s):
     after, previous, probe = query
     if probe is not None:
-        deadline = time.monotonic() + timeout_s
+        deadline = monotonic() + timeout_s
         try:
             after = motor._dispatcher._finish_lite_status(probe, timeout_s)
         except ArmTimeoutError as error:
             raise ArmTimeoutError(
                 f"Motor {motor._id} drive state read timed out"
             ) from error
-        timeout_s = max(0, deadline - time.monotonic())
+        timeout_s = max(0, deadline - monotonic())
 
     def current():
         sample = motor._drive_status
@@ -286,10 +287,7 @@ class A7liteMotor(_MotorEnableFeedback):
             if sample is not None:
                 if sample.is_fresh():
                     return sample
-                if (
-                    sample.enabled is None
-                    and time.monotonic() - sample.received_at <= 0.5
-                ):
+                if sample.enabled is None and monotonic() - sample.received_at <= 0.5:
                     return sample
 
         sample = self._wait_status(timeout_s, current)
@@ -299,7 +297,7 @@ class A7liteMotor(_MotorEnableFeedback):
 
     def _query_enable_after_command(self, timeout_s: float) -> JointEnableState:
         with _enable_wait_lock(self._enable_query_lock):
-            after = time.monotonic()
+            after = monotonic()
             previous = self._enable_feedback
             self._query_drive_state(timeout_s)
             sample = self._enable_feedback

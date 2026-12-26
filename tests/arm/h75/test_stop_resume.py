@@ -5,6 +5,7 @@ import time
 
 import can
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import ControlMode, JointEnableState, StateError
 from linkerbot_arm._transport.reception import reception_time
@@ -75,7 +76,7 @@ def test_stop_requires_fresh_position_and_resume_requires_fresh_current(arm):
     for motor in arm._motors:
         bus.enabled_by_id[motor._id] = 1
         motor._enabled = True
-    with reception_time(time.monotonic() - 2):
+    with reception_time(monotonic() - 2):
         arm._motors[-1]._consume_poll(SensorType.POSITION, bytes(4))
         arm._motors[-1]._consume_poll(SensorType.CURRENT, bytes(4))
     with pytest.raises(StateError, match=r"hold unconfirmed.*J7.*position feedback"):
@@ -136,7 +137,7 @@ def test_enable_reseeds_cancelled_pending_position(arm, monkeypatch):
             motor,
             "_query_enable_state",
             lambda timeout_s, motor=motor: JointEnableState(
-                motor._id, motor._enabled, time.monotonic()
+                motor._id, motor._enabled, monotonic()
             ),
         )
         monkeypatch.setattr(motor, "_read_enabled", lambda motor=motor: motor._enabled)

@@ -22,6 +22,7 @@ from functools import partial
 
 import can
 from linkerbot_transport import SendOutcome
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm._transport import protocol
 from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
@@ -76,14 +77,14 @@ def _request_state(motor, command: bytes, timeout_s: float) -> JointEnableState 
             and dispatcher._axis_for_drive(motor._id, "p7") is not None
         ):
             probe = dispatcher._begin_p7_status(motor._id, command == _ENTER_REST_STATE)
-            deadline = time.monotonic() + timeout_s
+            deadline = monotonic() + timeout_s
             try:
                 after = dispatcher._finish_p7_status(probe, timeout_s)
             except TimeoutError:
                 return None
-            timeout_s = max(0, deadline - time.monotonic())
+            timeout_s = max(0, deadline - monotonic())
         else:
-            after = time.monotonic()
+            after = monotonic()
             sent = _send_motor_control(dispatcher, motor._id, command)
             if sent is not None and sent.claimed_at_s is not None:
                 after = max(after, sent.claimed_at_s)
@@ -840,7 +841,7 @@ class MotorV2(_MotorEnableFeedback):
         ):
             return self._poll_complete_state(interval)
         received = self._feedback.angle_received_at
-        if received is not None and time.monotonic() - received < (
+        if received is not None and monotonic() - received < (
             1.5 * getattr(self, "_feedback_interval", _HEARTBEAT_INTERVAL_S)
         ):
             return
@@ -867,7 +868,7 @@ class MotorV2(_MotorEnableFeedback):
         self, interval: float, *, reuse_control=True, query=True, deadline=None
     ):
         """Read state independently of targets, retaining the idle watchdog hold."""
-        now = time.monotonic()
+        now = monotonic()
         received = self._feedback.angle_received_at
         stale = received is not None and now - received > 0.5
         if stale and not getattr(self, "_feedback_loss_logged", False):

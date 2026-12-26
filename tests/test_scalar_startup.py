@@ -2,12 +2,12 @@
 
 import math
 import struct
-import time
 import uuid
 
 import can
 import pytest
 from can.interfaces.virtual import VirtualBus
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import A7, H75, P7, StateError, TimeoutError
 from linkerbot_arm._transport.can import ManagedCANDispatcher
@@ -121,7 +121,7 @@ def test_public_scalar_startup_uses_native_wire(cls, side, first, case, monkeypa
 
         monkeypatch.setattr(VirtualBus, "send", respond)
         if case == "normal":
-            started = time.monotonic()
+            started = monotonic()
             with cls(side, channel, "virtual") as arm:
                 readings = [0.5] * 6 + [0.375]
                 angles = (
@@ -134,7 +134,7 @@ def test_public_scalar_startup_uses_native_wire(cls, side, first, case, monkeypa
                     assert arm.get_control_angles() == [0.25] * 7
                 assert arm.get_temperatures() == [31] * 7
                 assert arm.get_snapshot().angles == pytest.approx(angles)
-                assert started <= arm.get_snapshot().captured_at <= time.monotonic()
+                assert started <= arm.get_snapshot().captured_at <= monotonic()
                 assert [m.position_kp for m in arm._motors] == [0.5] * 7
                 if not h75:
                     expected = (

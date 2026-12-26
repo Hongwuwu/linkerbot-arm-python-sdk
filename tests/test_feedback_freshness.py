@@ -15,6 +15,11 @@ from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 
 
+def use_feedback_clock(monkeypatch, now):
+    monkeypatch.setattr("linkerbot_arm._transport.reception.monotonic", now)
+    monkeypatch.setattr("linkerbot_arm.feedback.monotonic", now)
+
+
 @pytest.fixture(autouse=True)
 def no_hardware(monkeypatch):
     def forbidden(*args, **kwargs):
@@ -71,7 +76,7 @@ def make_arm(cls):
 @pytest.mark.parametrize("cls", [A7, A7lite, P7])
 def test_full_chain_missing_fresh_stale_recovery_close_and_bus_error(cls, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    use_feedback_clock(monkeypatch, lambda: clock[0])
     arm = make_arm(cls)
     assert not arm._read_feedback().is_fresh(0.5)
     for motor in arm._motors:
@@ -103,7 +108,7 @@ def test_full_chain_missing_fresh_stale_recovery_close_and_bus_error(cls, monkey
 
 def test_a7_receive_time_survives_delayed_consumption_and_partial_polling(monkeypatch):
     clock = [10.0]
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    use_feedback_clock(monkeypatch, lambda: clock[0])
     motor = A7Motor(61, Mock())
     deliver(motor)
     original = motor._feedback
@@ -120,7 +125,7 @@ def test_a7_receive_time_survives_delayed_consumption_and_partial_polling(monkey
 @pytest.mark.parametrize("cls", [A7Motor, A7liteMotor, MotorV2])
 def test_targets_and_registers_do_not_refresh_measurements(cls, monkeypatch):
     clock = [10.0]
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    use_feedback_clock(monkeypatch, lambda: clock[0])
     motor = cls(61, Mock())
     deliver(motor)
     sample = motor._feedback
@@ -178,7 +183,7 @@ def test_malformed_frames_do_not_freshen(cls, fault):
 
 @pytest.mark.parametrize("cls", [A7Motor, A7liteMotor, MotorV2])
 def test_wall_clock_jump_and_legacy_mutation_cannot_change_freshness(cls, monkeypatch):
-    monkeypatch.setattr("time.monotonic", lambda: 100.0)
+    use_feedback_clock(monkeypatch, lambda: 100.0)
     monkeypatch.setattr("time.time", lambda: -1e9)
     motor = cls(61, Mock())
     deliver(motor)
@@ -302,7 +307,7 @@ def test_a7_nonfinite_reply_invalidates_feedback_but_not_register_cache(
     register, field, invalid, monkeypatch
 ):
     clock = [100.0]
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    use_feedback_clock(monkeypatch, lambda: clock[0])
     motor = A7Motor(61, Mock())
     relay = motor._get_relay(register)
     deliver(motor)

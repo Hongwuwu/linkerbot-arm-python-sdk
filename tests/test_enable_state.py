@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import can
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7,
@@ -154,7 +155,7 @@ def device(request):
     if cls is P7:
         types[5:] = [MotorV2] * 2
     arm._motors = [kind(mid, bus) for kind, mid in zip(types, range(61, 68))]
-    stamp = time.monotonic()
+    stamp = monotonic()
     for motor in arm._motors:
         motor._enabled = False
         motor._angle = motor._control_angle = AngleState(angle=0, timestamp=time.time())
@@ -259,7 +260,7 @@ def test_stale_samples_keep_receive_time_and_are_not_current(device):
     arm, bus = device
     arm.get_enable_state(timeout=0.01)
     for motor in arm._motors:
-        motor._enable_feedback = JointEnableState(motor._id, True, time.monotonic() - 2)
+        motor._enable_feedback = JointEnableState(motor._id, True, monotonic() - 2)
     before = len(bus.sent)
     first = arm.get_enable_state(refresh=False)
     second = arm.get_enable_state(refresh=False)
@@ -468,8 +469,8 @@ def test_h75_brake_release_orders_disabled_replies_in_one_clock_tick(
 
     arm, bus = device
     motor = arm._motors[0]
-    tick = time.monotonic()
-    monkeypatch.setattr(h75_motor, "time", SimpleNamespace(monotonic=lambda: tick))
+    tick = monotonic()
+    monkeypatch.setattr(h75_motor, "monotonic", lambda: tick)
     send = bus.send
 
     def send_with_disabled_reply(message):
@@ -521,7 +522,7 @@ def test_buffered_old_reply_cannot_satisfy_fresh_query(device, monkeypatch):
 
     arm, bus = device
     reply = bus.reply
-    old_received = time.monotonic() - 1
+    old_received = monotonic() - 1
 
     def delayed(mid, payload, *, extended=False):
         with reception_time(old_received):
@@ -947,7 +948,7 @@ def test_p7_rejects_feedback_received_before_tx_claim(monkeypatch, request_kind)
 
     bus = QueuedBus()
     motor = MotorV2(67, bus)
-    received = time.monotonic() + 1
+    received = monotonic() + 1
 
     def queued_send(message):
         assert message.arbitration_id == 67

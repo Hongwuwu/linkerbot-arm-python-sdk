@@ -12,6 +12,7 @@ import can
 import pytest
 from can.interfaces.virtual import VirtualBus
 from linkerbot_transport import _native
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7lite,
@@ -100,14 +101,14 @@ def test_public_lite_constructor_uses_native_startup(channel, monkeypatch, side,
             return result
 
         monkeypatch.setattr(VirtualBus, "send", respond)
-        started = time.monotonic()
+        started = monotonic()
         with A7lite(side, channel, "virtual") as arm:
             assert arm.get_angles() == [
                 (32000 + mid) / 65535 * 25.14 - 12.57 for mid in range(first, first + 7)
             ]
             snapshot = arm.get_snapshot()
             assert snapshot.angles == tuple(arm.get_angles())
-            assert started <= snapshot.captured_at <= time.monotonic()
+            assert started <= snapshot.captured_at <= monotonic()
             assert [motor.control_angle.angle for motor in arm._motors] == [0.125] * 7
             assert all(motor.speed_filt_gain == 0.5 for motor in arm._motors)
         assert not arm._can_dispatcher._recv_thread.is_alive()

@@ -7,6 +7,7 @@ from enum import IntEnum
 from functools import partial
 
 import can
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm._transport import protocol
 from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
@@ -622,10 +623,7 @@ class A7Motor(_MotorEnableFeedback):
             def begin_combined(notify, deadline=None):
                 nonlocal warned
                 received = self._packed_received_at
-                if (
-                    received is not None
-                    and time.monotonic() - received > _FEEDBACK_LOST_S
-                ):
+                if received is not None and monotonic() - received > _FEEDBACK_LOST_S:
                     if not warned:
                         logger.error("Motor %d lost complete 0x08 feedback", self._id)
                         warned = True
@@ -639,7 +637,7 @@ class A7Motor(_MotorEnableFeedback):
                 if (
                     not slots.scheduled(self)
                     and last_control is not None
-                    and time.monotonic() - last_control < combined_interval_s
+                    and monotonic() - last_control < combined_interval_s
                 ):
                     return None
                 # The RX decoder accepts a valid combined reply independently
@@ -703,7 +701,7 @@ class A7Motor(_MotorEnableFeedback):
             _COMBINED_POLL,
         ):
             received = self._control_reply_received_at
-            if received is not None and time.monotonic() - received < interval_s:
+            if received is not None and monotonic() - received < interval_s:
                 return None
 
         def send():

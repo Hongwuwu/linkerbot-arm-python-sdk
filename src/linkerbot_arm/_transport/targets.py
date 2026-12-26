@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 from linkerbot_transport import SendOutcome, TransmitArbiter, TransmitHealth, _native
+from linkerbot_transport._native_tx import monotonic
 from linkerbot_transport.errors import QueueFullError, TransportError
 from linkerbot_transport.errors import TimeoutError as TransportTimeoutError
 from linkerbot_transport.errors import ValidationError as TransportValidationError
@@ -104,6 +105,10 @@ class TargetQueueMixin:
     _native = False
     _arm_cycle = None
 
+    def _target_now(self):
+        # Absolute deadlines must use the clock of the queue that enforces them.
+        return monotonic() if self._native else time.monotonic()
+
     def _init_target_queue(self):
         if (
             not hasattr(TransmitArbiter, "submit_fifo_batch")
@@ -165,7 +170,9 @@ class TargetQueueMixin:
         # Only this stop/resume caller may replace the cancelled target cache.
         with self._target_lock:
             self._hold_owner = threading.get_ident()
-            deadline = self._hold_deadline = time.monotonic() + _HOLD_DISPATCH_TIMEOUT_S
+            deadline = self._hold_deadline = (
+                self._target_now() + _HOLD_DISPATCH_TIMEOUT_S
+            )
             self._hold_receipts = []
             self._hold_ready = False
             self._held_motor_ids.clear()
@@ -175,11 +182,11 @@ class TargetQueueMixin:
                 for receipt, motor_ids in self._hold_receipts:
                     try:
                         if _active_enable.get() is not None:
-                            while not receipt.done() and time.monotonic() < deadline:
+                            while not receipt.done() and self._target_now() < deadline:
                                 _enable_sleep(_ENABLE_WAIT_SLICE_S)
                             _check_enable()
                         result = receipt.result(
-                            timeout=max(0.0, deadline - time.monotonic())
+                            timeout=max(0.0, deadline - self._target_now())
                         )
                         if result.outcome is not SendOutcome.DISPATCHED:
                             raise CANError("Stop hold was not dispatched")
@@ -252,7 +259,7 @@ class TargetQueueMixin:
             or timeout_s <= 0
         ):
             raise ValidationError("checked-send timeout must be finite and positive")
-        deadline = time.monotonic() + timeout_s
+        deadline = self._target_now() + timeout_s
         stopped = _active_enable.get()
         try:
             _check_enable()
@@ -268,7 +275,7 @@ class TargetQueueMixin:
                 with self._checked_condition:
                     while not receipt.done() and self._checked_error is None:
                         _check_enable()
-                        remaining = deadline - time.monotonic()
+                        remaining = deadline - self._target_now()
                         if remaining <= 0:
                             raise ReceiptTimeoutError(
                                 "physical backend did not complete"
@@ -357,7 +364,7 @@ class TargetQueueMixin:
                 if holding
                 else None
                 if budget is None
-                else time.monotonic() + budget
+                else self._target_now() + budget
             )
             frames = (target.message for target in targets)
             stopped = _active_enable.get()
@@ -425,7 +432,7 @@ class TargetQueueMixin:
             if self._motion_paused:
                 raise StateError("Motion stopped; call resume() before new targets")
             budget = self._max_target_age_s
-            deadline = None if budget is None else time.monotonic() + budget
+            deadline = None if budget is None else self._target_now() + budget
             frames = tuple(target.message for target in targets)
             batch = None if self._native else _LatestPositionBatch(frames)
             try:
@@ -488,7 +495,9 @@ class TargetQueueMixin:
             try:
                 motor._heartbeat_receipt = self._submit_target_frames(
                     (build_message(),),
-                    deadline_at_s=None if budget is None else time.monotonic() + budget,
+                    deadline_at_s=None
+                    if budget is None
+                    else self._target_now() + budget,
                     max_pending_age_s=budget,
                 )
                 self._track_motion_receipt(motor._heartbeat_receipt)
@@ -847,7 +856,7 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
         if (
             received is None
             or not math.isfinite(sample.angle)
-            or not 0 <= time.monotonic() - received <= 0.5
+            or not 0 <= monotonic() - received <= 0.5
         ):
             raise StateError(
                 f"Motor {motor._id} position feedback is stale; hold unconfirmed"

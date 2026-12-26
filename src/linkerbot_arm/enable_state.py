@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from linkerbot_transport import _native
+from linkerbot_transport._native_tx import monotonic
 
 from .exceptions import (
     CANError,
@@ -92,7 +93,7 @@ class JointEnableState:
         return (
             self.enabled is not None
             and self.received_at is not None
-            and 0 <= time.monotonic() - self.received_at <= max_age_s
+            and 0 <= monotonic() - self.received_at <= max_age_s
         )
 
 
@@ -189,7 +190,7 @@ class _MotorEnableFeedback:
             with self._enable_receiving_lock:
                 # Drop both old replies and replies delivered while the
                 # write was queued. Arm enable reads back after the send.
-                self._enable_since = time.monotonic()
+                self._enable_since = monotonic()
                 self._enable_feedback = None
                 self._enable_changing = False
 
@@ -212,7 +213,7 @@ class _MotorEnableFeedback:
 
     def _query_scalar_enable_state(self, opcode, timeout_s):
         with _enable_wait_lock(self._enable_query_lock):
-            after = time.monotonic()
+            after = monotonic()
             observed = self._observe_scalar_state(opcode, timeout_s)
             if observed is None:
                 value = self._read_register(opcode, timeout_s)[0]

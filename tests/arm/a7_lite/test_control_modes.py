@@ -237,11 +237,8 @@ def test_standalone_drive_state_query_requires_new_report_in_same_clock_tick(
             )
 
     dispatcher.send.side_effect = report
-    tick = lite_motor.time.monotonic()
-    wall_clock = lite_motor.time.time
-    monkeypatch.setattr(
-        lite_motor, "time", SimpleNamespace(monotonic=lambda: tick, time=wall_clock)
-    )
+    tick = lite_motor.monotonic()
+    monkeypatch.setattr(lite_motor, "monotonic", lambda: tick)
     with reception_time(tick):
         assert motor._query_drive_state(timeout_s=0) == (False, 0)
         state = 2

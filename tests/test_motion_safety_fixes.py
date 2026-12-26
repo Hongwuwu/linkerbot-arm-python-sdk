@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7,
@@ -79,7 +80,7 @@ def make_arm(kinetix_module):
             motor._limit_spd = 0.5
             motor._enabled = True
             motor._feedback = JointFeedback(
-                position, 0.0, 0.0, time.monotonic(), time.monotonic(), time.monotonic()
+                position, 0.0, 0.0, monotonic(), monotonic(), monotonic()
             )
             if isinstance(motor, A7Motor):
                 motor._read_register_float = lambda *args: position
@@ -340,7 +341,7 @@ def test_external_p7_targets_limit_steps_reversal_and_stalls(make_arm, monkeypat
     arm, _ = make_arm(P7)
     clock = [0.0]
     module = importlib.import_module(P7.__module__)
-    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
     assert arm._set_angles([1] * 7) is None
     assert arm.get_control_angles() == [0.0] * 7
     previous, velocity = 0.0, 0.0
@@ -370,7 +371,7 @@ def test_p7_rejected_batch_keeps_limiter_seed_and_lifecycle_reseeds(
     arm, dispatcher = make_arm(P7, position=0.2)
     clock = [0.0]
     module = importlib.import_module(P7.__module__)
-    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
     dispatcher.reject = True
     with pytest.raises(Full):
         arm._set_angles([1] * 7)
@@ -477,7 +478,7 @@ def test_p7_stream_derivatives_remain_bounded_across_variable_periods(
     arm.set_velocities([2.0] * 7)
     clock = [0.0]
     module = importlib.import_module(P7.__module__)
-    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
     arm._set_angles([5] * 7)
     previous, velocity = 0.0, 0.0
 

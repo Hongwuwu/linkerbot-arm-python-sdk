@@ -4,6 +4,7 @@ import time
 from typing import Literal
 
 from linkerbot_transport import SendOutcome
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm.feedback import ArmFeedback, read_feedback
 from linkerbot_arm._transport import arm_dispatcher, close_arm, exit_arm, protocol
@@ -289,7 +290,7 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         self._stream_target_receipt = None
 
     def _limit_stream_target(self, target):
-        now = time.monotonic()
+        now = monotonic()
         previous = getattr(self, "_stream_target_state", None)
         receipt = getattr(self, "_stream_target_receipt", None)
         if (

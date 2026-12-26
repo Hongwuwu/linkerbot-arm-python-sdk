@@ -2,12 +2,12 @@
 
 import struct
 import threading
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import can
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7lite,
@@ -33,7 +33,7 @@ def arm():
     arm._closed = False
     arm._control_modes = [ControlMode.CSP] * 7
     arm._kx.forward_kinematics = lambda _: ORIGIN
-    stamp = time.monotonic()
+    stamp = monotonic()
     for motor in arm._motors:
         motor._enabled = True
         motor._limit_spd = 0.25
@@ -185,7 +185,7 @@ def test_enable_replaces_cancelled_target_before_next_csp_move(arm, monkeypatch)
             motor,
             "_query_enable_after_command",
             lambda timeout_s, motor=motor: JointEnableState(
-                motor._id, motor._enabled, time.monotonic(), 0
+                motor._id, motor._enabled, monotonic(), 0
             ),
         )
 

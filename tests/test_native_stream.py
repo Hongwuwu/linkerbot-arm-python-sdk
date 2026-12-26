@@ -12,6 +12,7 @@ import can
 import pytest
 from can.interfaces.virtual import VirtualBus
 from linkerbot_transport import SendOutcome, SendResult
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7,
@@ -571,7 +572,7 @@ def test_error_after_native_path_admission_revokes_the_path(monkeypatch):
 
 def test_p7_external_target_reseeds_after_owned_cartesian_stream():
     with stream_arm(P7) as (arm, peer):
-        arm._stream_target_state = ([1.0] * 7, [0.1] * 7, time.monotonic() - 1)
+        arm._stream_target_state = ([1.0] * 7, [0.1] * 7, monotonic() - 1)
         stream(arm, [[0.05] * 7], settle=False)
         assert all(peer.recv(1) for _ in range(7))
         arm.get_angles = lambda: [0.04] * 7
@@ -582,7 +583,7 @@ def test_p7_external_target_reseeds_after_owned_cartesian_stream():
 def test_p7_limiter_resumes_from_measured_angles_after_queued_target_expires():
     with stream_arm(P7) as (arm, peer):
         dispatched = _PositionReceipt(7)
-        arm._stream_target_state = ([0.3] * 7, [0.25] * 7, time.monotonic() - 1)
+        arm._stream_target_state = ([0.3] * 7, [0.25] * 7, monotonic() - 1)
         arm._stream_target_receipt = dispatched
         dispatched.seal(CANError("position expired in the CAN queue"))
         arm.get_angles = lambda: [0.04] * 7

@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 from linkerbot_transport import SendOutcome, SendReceipt, SendResult
+from linkerbot_transport._native_tx import monotonic
 from linkerbot_transport.errors import QueueFullError
 from linkerbot_transport.errors import TimeoutError as TransportTimeoutError
 
@@ -19,11 +20,12 @@ _INITIAL_CONTROL_PERIOD_S = 0.01
 class _PositionReceipt(Future):
     """Collect real transport receipts without holding the target lock on TX."""
 
-    def __init__(self, frame_count):
+    def __init__(self, frame_count, *, clock=None):
         super().__init__()
         self.frame_count = frame_count
         self.sent_frames = 0
-        self.accepted_at_s = time.monotonic()
+        self._clock = time.monotonic if clock is None else clock
+        self.accepted_at_s = self._clock()
         self._children = 0
         self._sealed = False
         self._error = None
@@ -46,7 +48,7 @@ class _PositionReceipt(Future):
             self._publishing = True
         self.set_result(
             SendResult(
-                SendOutcome.SUPERSEDED, 0, self.accepted_at_s, None, time.monotonic()
+                SendOutcome.SUPERSEDED, 0, self.accepted_at_s, None, self._clock()
             )
         )
 
@@ -138,7 +140,6 @@ class FeedbackSlots:
     def __init__(self, dispatcher, interval_s, motors, *, layout="shared"):
         self.dispatcher = dispatcher
         self.interval_s = interval_s
-        self.epoch = time.monotonic()
         self._lock = threading.RLock()
         self._active = False
         self._pending = None
@@ -153,6 +154,7 @@ class FeedbackSlots:
         self._native = getattr(dispatcher, "_arm_cycle", None)
         if not all(hasattr(motor, "_id") for motor in self._motors):
             self._native = None
+        self.epoch = monotonic() if self._native is not None else time.monotonic()
 
     def start(self):
         if self._native is not None:

@@ -32,7 +32,7 @@ def ranges(motor, torque=80):
 
 
 def test_real_packed_frame_uses_per_joint_ranges_and_reception_clock(monkeypatch):
-    monkeypatch.setattr(time, "monotonic", lambda: 123.0)
+    monkeypatch.setattr("linkerbot_arm._transport.reception.monotonic", lambda: 123.0)
     motor = A7Motor(61, Mock())
     motor._on_message(packed())
     assert motor._feedback.angle_received_at is None  # no guessed scale
@@ -110,7 +110,10 @@ def test_each_measurement_skips_queries_during_command_feedback_then_resumes(
     motor = A7Motor(61, dispatcher)
     ranges(motor)
     clock = [123.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "linkerbot_arm._transport.reception.monotonic", lambda: clock[0]
+    )
+    monkeypatch.setattr("linkerbot_arm.arm.a7.motor.monotonic", lambda: clock[0])
     motor._on_message(packed())
     for sensor in (SensorType.POSITION, SensorType.VELOCITY, SensorType.TORQUE):
         relay = motor._get_relay(sensor)
@@ -157,7 +160,10 @@ def test_queued_query_holds_relay_until_physical_dispatch_and_reply_timeout():
 def test_v2_control_replies_suppress_redundant_holds(monkeypatch):
     motor = MotorV2(66, Mock())
     clock = [100.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "linkerbot_arm._transport.reception.monotonic", lambda: clock[0]
+    )
+    monkeypatch.setattr("linkerbot_arm.arm.p7.motor_v2.monotonic", lambda: clock[0])
     motor._feedback_interval = 0.0025
     motor._on_message(
         can.Message(

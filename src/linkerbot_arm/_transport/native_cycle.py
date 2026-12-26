@@ -14,6 +14,7 @@ from linkerbot_transport import SendOutcome
 from linkerbot_transport._native_tx import (
     _frame,
     microseconds,
+    monotonic,
     native_time,
     python_time,
 )
@@ -57,7 +58,7 @@ class NativeArmCycle:
                 id(arm),
                 frames,
                 interval,
-                native_time(time.monotonic()),
+                native_time(monotonic()),
                 slots is not None,
             )
             self._monitor(
@@ -77,7 +78,7 @@ class NativeArmCycle:
                 combined,
                 list(intervals.items()),
                 slots.interval_s if slots else None,
-                native_time(slots.epoch if slots else time.monotonic()),
+                native_time(slots.epoch if slots else monotonic()),
             )
             self._monitor(motor, monitors)
 
@@ -99,7 +100,7 @@ class NativeArmCycle:
             self._drain()
             if not self._monitors:
                 return
-            now = time.monotonic()
+            now = monotonic()
             if now < self._next_check:
                 return
             self._next_check = now + 0.1
@@ -158,7 +159,7 @@ class NativeArmCycle:
                 targets = self._targets(points, index, mid if state == "axis" else None)
                 child = self.dispatcher._tx.observe(ticket, len(targets))
                 status, _, accepted, *_ = ticket.result()
-                stamp = time.time() - (time.monotonic() - python_time(accepted))
+                stamp = time.time() - (monotonic() - python_time(accepted))
                 for target in targets:
                     angle = target.updates.get("_control_angle")
                     if angle is not None:
@@ -191,7 +192,9 @@ class NativeArmCycle:
             if dispatcher._motion_paused:
                 raise StateError("Motion stopped; call resume() before new targets")
             dispatcher._require_running()
-            receipt = _PositionReceipt(frame_count or sum(map(len, points)))
+            receipt = _PositionReceipt(
+                frame_count or sum(map(len, points)), clock=monotonic
+            )
             key = id(receipt)
             # Keep the receipt alive before native admission. An adapter can
             # raise after C++ accepts the path but before it returns the result.

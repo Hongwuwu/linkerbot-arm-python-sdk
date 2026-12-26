@@ -137,7 +137,7 @@ def test_a7_feedback_queries_do_not_insert_position_targets():
 
 def test_v2_high_rate_feedback_uses_query_and_only_idle_watchdog_holds(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("linkerbot_arm.arm.p7.motor_v2.monotonic", lambda: clock[0])
     dispatcher = QueuedDispatcher(capacity=10, clock=lambda: clock[0])
     motor = MotorV2(66, dispatcher)
     motor._enabled = True
