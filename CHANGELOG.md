@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Compare enable replies, feedback and motion deadlines on one clock, including on Windows systems with a coarse monotonic timer.
 - Reject invalid enable states and non-finite startup parameters, and ignore malformed H75 temperature frames.
 - Use the latest complete seven-axis feedback at startup while keeping commanded targets separate from measured values.
 - Allow scalar drives to use the remaining shutdown deadline when confirming a disable command.
