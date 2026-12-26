@@ -16,7 +16,7 @@ from linkerbot_arm.motion_timer import MotionTimer
 
 
 @pytest.fixture
-def device(monkeypatch):
+def device(monkeypatch, native_cycle_timer):
     channel = f"lite-modes-{uuid.uuid4().hex}"
     with (
         VirtualBus(channel=channel) as peer,

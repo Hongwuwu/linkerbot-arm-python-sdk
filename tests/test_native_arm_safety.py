@@ -22,6 +22,8 @@ from linkerbot_arm.relay import DataRelay
 from tests.test_motion_batches import make_arm
 from tests.test_native_lite import feedback
 
+pytestmark = pytest.mark.usefixtures("native_cycle_timer")
+
 
 @contextmanager
 def virtual_arm(model):

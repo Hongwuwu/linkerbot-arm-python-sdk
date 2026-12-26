@@ -18,7 +18,7 @@ _REPORT_OFF = bytes.fromhex("0102030405060000")
 
 
 @pytest.fixture
-def polling_bus(monkeypatch):
+def polling_bus(monkeypatch, native_cycle_timer):
     channel = f"lite-polling-{uuid.uuid4().hex}"
     with (
         VirtualBus(channel=channel) as peer,

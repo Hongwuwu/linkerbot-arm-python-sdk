@@ -66,7 +66,7 @@ def assert_frames(actual, expected):
 
 
 @pytest.fixture
-def connection(monkeypatch, virtual_drivers):
+def connection(monkeypatch, virtual_drivers, native_cycle_timer):
     adapters = []
 
     # Exercise each requested backend's model-specific pacing without hardware.

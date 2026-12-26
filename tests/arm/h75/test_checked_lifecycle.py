@@ -20,7 +20,7 @@ from tests.test_motion_batches import QueuedDispatcher
 
 
 @pytest.fixture(params=["dispatcher", "cantransport"])
-def connected(request, arm, monkeypatch, virtual_drivers):
+def connected(request, arm, monkeypatch, virtual_drivers, native_cycle_timer):
     configure(arm, enable=False)
     name = "h75-lifecycle-" + uuid.uuid4().hex
     peer = can.Bus(interface="virtual", channel=name)
@@ -258,12 +258,21 @@ def test_enabled_drives_without_brake_command_cannot_admit_motion(connected, mod
             operation()
     assert not any(payload[:1] in (b"\x0a", b"\xf4") for _, payload in seen)
 
+    # This fixture does not run periodic polling. Supply a new stationary
+    # sample before each check so setup time cannot mask the brake interlock.
+    def refresh_feedback():
+        for motor in arm._motors:
+            motor._update_combined_feedback(b"\x94" + bytes(7))
+
+    refresh_feedback()
     arm.emergency_stop()
+    refresh_feedback()
     with pytest.raises(StateError, match="brake release"):
         arm.resume()
     assert arm.is_software_stopped()
     arm.enable()
     assert arm.is_software_stopped()
+    refresh_feedback()
     arm.resume()
     assert not arm.is_software_stopped()
 

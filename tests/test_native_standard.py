@@ -11,6 +11,8 @@ from linkerbot_arm import A7, H75, P7, PollingPlan, ValidationError
 from linkerbot_arm.arm.a7.motor import A7Motor
 from tests.test_native_arm_safety import virtual_arm, wait_until
 
+pytestmark = pytest.mark.usefixtures("native_cycle_timer")
+
 
 def report(model, mid):
     if model is H75:

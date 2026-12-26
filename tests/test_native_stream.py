@@ -30,6 +30,8 @@ from linkerbot_arm.arm.common._joint_trajectory import plan_synchronized_joints
 from linkerbot_arm.arm.common._stream import stream_positions
 from tests.test_motion_batches import make_arm
 
+pytestmark = pytest.mark.usefixtures("native_cycle_timer")
+
 
 @contextmanager
 def stream_arm(model=A7):
