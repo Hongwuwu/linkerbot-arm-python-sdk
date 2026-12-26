@@ -560,7 +560,8 @@ def test_confirmation_wait_does_not_block_healthy_heartbeat(device):
             self._init_target_queue()
             self.waiting = threading.Event()
             self._tx = TransmitArbiter(
-                lambda work: self._dispatch_arm_work(work, self.deliver)
+                lambda work: self._dispatch_arm_work(work, self.deliver),
+                monotonic=self._target_now,
             )
             self._tx.open(generation=1)
 
@@ -854,7 +855,8 @@ def test_stop_cancels_unstarted_enable_without_cancelling_other_work(
             self.release = threading.Event()
             self.queued_enable = threading.Event()
             self._tx = TransmitArbiter(
-                lambda work: self._dispatch_arm_work(work, self.deliver)
+                lambda work: self._dispatch_arm_work(work, self.deliver),
+                monotonic=self._target_now,
             )
             self._tx.open(generation=1)
 

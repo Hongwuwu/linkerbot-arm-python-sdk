@@ -26,11 +26,13 @@ class QueuedDispatcher(TargetQueueMixin):
     def __init__(self, capacity=7, clock=None):
         self._init_target_queue()
         self.sent = []
+        if clock is not None:
+            self._target_now = clock
         self._tx = TransmitArbiter(
             lambda work: self._dispatch_arm_work(work, self.dispatch),
             fifo_capacity=capacity,
             mode=TransmitMode.CALLER,
-            **({} if clock is None else {"monotonic": clock}),
+            monotonic=self._target_now,
         )
         self._tx.open(generation=1)
 
@@ -233,12 +235,8 @@ def test_late_joint_encoding_failure_sends_nothing(cls):
 
 
 @pytest.mark.parametrize("cls,mode", MODELS)
-def test_age_rejects_new_groups_and_expires_unstarted_groups(monkeypatch, cls, mode):
+def test_age_rejects_new_groups_and_expires_unstarted_groups(cls, mode):
     now = [10.0]
-    monkeypatch.setattr(
-        "linkerbot_arm._transport.targets.time",
-        SimpleNamespace(monotonic=lambda: now[0]),
-    )
     dispatcher = QueuedDispatcher(capacity=21, clock=lambda: now[0])
     arm = make_arm(cls, dispatcher)
     arm.set_motion_queue_policy(max_target_age_s=0.05)

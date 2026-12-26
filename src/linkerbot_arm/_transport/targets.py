@@ -106,8 +106,8 @@ class TargetQueueMixin:
     _arm_cycle = None
 
     def _target_now(self):
-        # Absolute deadlines must use the clock of the queue that enforces them.
-        return monotonic() if self._native else time.monotonic()
+        # Both queues compare their TX claims with projected feedback timestamps.
+        return monotonic()
 
     def _init_target_queue(self):
         if (
@@ -470,6 +470,10 @@ class TargetQueueMixin:
         # credit a reply or refresh a P7 watchdog target.
         if self._motion_paused:
             raise StateError("Motion stopped; call resume() before new targets")
+        # The Python periodic scheduler supplies an absolute time.monotonic
+        # deadline. Carry only its remaining budget across the clock boundary.
+        if not self._native:
+            deadline = self._target_now() + (deadline - time.monotonic())
         receipt = self._queue_position_frames((target.message,), deadline, budget)
         self._track_motion_receipt(receipt)
         target.commit()

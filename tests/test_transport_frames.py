@@ -217,6 +217,35 @@ def test_mit_csp_and_run_mode_keep_wire_bytes(link, cls):
     assert bytes(frame.data) == bytes.fromhex("177000000000003f")
 
 
+def test_wrist_reply_uses_the_same_clock_as_the_queued_query(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from linkerbot_transport import _native_tx
+
+    # Amplify the Windows clock skew so a valid reply would deterministically
+    # look older than a TX claim taken from the unprojected Python clock.
+    monkeypatch.setattr(_native_tx, "_COARSE_CLOCK", True)
+    monkeypatch.setattr(_native_tx, "_OFFSET", _native_tx._OFFSET - 2.0)
+    channel = "wrist-clock-" + uuid.uuid4().hex
+    with can.Bus(interface="virtual", channel=channel) as peer:
+        with CANMessageDispatcher(channel, "virtual") as dispatcher:
+            motor = MotorV2(67, dispatcher)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                state = pool.submit(motor._query_enable_state, 1.0)
+                query = peer.recv(1)
+                assert query is not None and query.arbitration_id == 67
+                assert bytes(query.data) == b"\xff" * 7 + b"\xfa"
+                peer.send(
+                    can.Message(
+                        arbitration_id=67,
+                        is_extended_id=False,
+                        data=bytes.fromhex("0180187ff7ff0013"),
+                    ),
+                    timeout=1,
+                )
+                assert state.result(timeout=2).enabled is True
+
+
 def test_subscribe_unsubscribe_and_stop_inside_callback():
     channel = "arm-subscribe-" + uuid.uuid4().hex
     dispatcher = CANMessageDispatcher(channel, "virtual")

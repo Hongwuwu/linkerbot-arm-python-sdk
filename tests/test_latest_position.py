@@ -176,12 +176,8 @@ def test_position_group_reports_confirmed_prefix_on_send_failure(monkeypatch):
         dispatcher._tx.close()
 
 
-def test_age_budget_discards_stale_stream_target_without_replay(monkeypatch):
+def test_age_budget_discards_stale_stream_target_without_replay():
     clock = SimpleNamespace(now=10.0)
-    monkeypatch.setattr(
-        "linkerbot_arm._transport.targets.time",
-        SimpleNamespace(monotonic=lambda: clock.now),
-    )
     dispatcher = QueuedDispatcher(clock=lambda: clock.now)
     arm = make_arm(A7, dispatcher)
     for motor in arm._motors:
