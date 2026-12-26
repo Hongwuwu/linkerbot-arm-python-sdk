@@ -17,7 +17,8 @@ from linkerbot_arm.motion_timer import MotionTimer
 
 
 class ProfileDispatcher:
-    def __init__(self):
+    def __init__(self, enabled=1):
+        self.enabled = enabled
         self.callbacks = []
         self.sent = []
 
@@ -31,12 +32,27 @@ class ProfileDispatcher:
         reply = can.Message(
             arbitration_id=message.arbitration_id,
             is_extended_id=False,
-            data=b"\x2b\x01"
+            data=bytes([0x2B, self.enabled])
             if command == 0x2B
             else (bytes([command]) + struct.pack("<f", values.get(command, 1.0))),
         )
         for callback in self.callbacks:
             callback(reply)
+
+
+def test_direct_startup_rejects_invalid_enable_byte():
+    motor = A7Motor(61, ProfileDispatcher(enabled=9))
+    with pytest.raises(StateError, match="invalid enable state 9"):
+        motor.read_initial_state(timeout_s=0)
+
+
+def test_direct_lite_startup_rejects_nonfinite_float(monkeypatch):
+    motor = A7liteMotor(61, ProfileDispatcher())
+    monkeypatch.setattr(
+        motor, "_read_register", lambda *_: struct.pack("<f", float("inf"))
+    )
+    with pytest.raises(StateError, match="non-finite"):
+        motor.read_initial_state(timeout_s=0)
 
 
 def test_stationary_motor_uses_profile_register_for_duration(monkeypatch):
@@ -148,6 +164,18 @@ def test_target_validation_precedes_parameter_reads(arm, values):
     arm.get_angles.side_effect = AssertionError("must validate before reading")
     with pytest.raises((ValueError, ValidationError)):
         arm.move_j(values)
+    arm.get_angles.assert_not_called()
+    arm._set_angles.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [None, "0.1", 1e100, float("inf"), float("nan")])
+def test_malformed_position_retains_axis_diagnostic_before_submission(arm, invalid):
+    values = [0.5] * 7
+    values[4] = invalid
+    with pytest.raises(
+        ValidationError, match="Joint 4 angle must be a finite float32 value"
+    ):
+        arm.move_j(values, blocking=False)
     arm.get_angles.assert_not_called()
     arm._set_angles.assert_not_called()
 

@@ -40,6 +40,24 @@ TRANSPORT_PRIVATE_CHANGES = {
         "_bind_signatures",
         "_lifecycle_acquire",
         "_lifecycle_release",
+        # Native MiniCANFD owns the loader, frame buffers, and destruction.
+        "_canonical_library_key",
+        "_library_key",
+        "_lifecycle_snapshot",
+        "_load_library",
+        "_preload_vendor_dependencies",
+        "_library_candidates",
+        "_default_library_name",
+        "_ctypes_loader",
+        "_mark_finalize_unsafe",
+        "CANFDInterface._open",
+        "CANFDInterface._build_ctypes_config",
+        "CANFDInterface._ensure_open",
+        "CANFDInterface._fill_frame",
+        "CANFDInterface._fill_tx_frame",
+        "CANFDInterface._message_to_frame",
+        "CANFDInterface._frame_to_message",
+        "CANFDInterface.__del__",
     },
     "linkerbot/comm/canfd/socketcan_backend.py": {
         "_LinkState.__init__",
@@ -51,6 +69,10 @@ TRANSPORT_PRIVATE_CHANGES = {
         "CANFDMessageDispatcher._complete_receipt",
         "CANFDMessageDispatcher._fail_receipt",
         "CANFDMessageDispatcher._take_receipt",
+    },
+    "linkerbot/motion_timer.py": {
+        # The native clock owns expiry; it never invokes a Python callback.
+        "MotionTimer._on_done",
     },
 }
 
@@ -134,6 +156,15 @@ def test_all_original_signatures(relative, record):
                 "returns": "bytes",
                 "decorators": [],
             }
+            continue
+        if name in {
+            "A7._check_motors",
+            "A7lite._check_motors",
+            "P7._check_motors",
+            "H75._check_motors",
+        }:
+            # Public construction now performs this read in the native device.
+            assert name not in signatures
             continue
         if (
             relative == "linkerbot/comm/can/can.py"

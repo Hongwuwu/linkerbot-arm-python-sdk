@@ -4,6 +4,8 @@ from collections import deque
 
 import can
 import pytest
+from linkerbot_transport._python_can import ChannelClaim
+from linkerbot_transport.errors import DeviceFaultError, QueueFullError
 
 from linkerbot_arm import (
     DiscoveryConfig,
@@ -49,31 +51,35 @@ def _joints(model, side="left"):
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
-    replies = {}
-    links = {}
+def rig(monkeypatch):
+    replies, queued = {}, {}
+    links, close_failure = {}, {}
     opened, closed = [], []
-    monkeypatch.setattr(_socketcan, "_SYSFS", tmp_path)
+    monkeypatch.setattr(_socketcan, "_links", lambda: links)
 
     def register(
-        channel, responder=None, *, flags="0x1", link_type=280, fail_close=False
+        channel,
+        responder=None,
+        *,
+        flags="0x1",
+        link_type=280,
+        fail_close=False,
+        backlog=(),
     ):
-        path = tmp_path / channel
-        path.mkdir()
-        (path / "type").write_text(str(link_type))
-        (path / "flags").write_text(flags)
-        # A CAN device can be administratively UP with operstate "unknown".
-        (path / "operstate").write_text("unknown")
+        links[channel] = (link_type == 280, bool(int(flags, 0) & 0x1))
         replies[channel] = responder
-        links[channel] = fail_close
+        queued[channel] = backlog
+        close_failure[channel] = fail_close
 
     class FakeBus:
-        def __init__(self, *, channel, interface, receive_own_messages, ignore_config):
+        def __init__(self, *, channel, interface, receive_own_messages, bitrate):
             assert (
-                interface == "socketcan" and not receive_own_messages and ignore_config
+                interface == "socketcan"
+                and not receive_own_messages
+                and bitrate == 1_000_000
             )
             self.channel = channel
-            self.rx = deque()
+            self.rx = deque(queued[channel])
             opened.append(channel)
 
         def send(self, request, *, timeout):
@@ -91,10 +97,11 @@ def rig(tmp_path, monkeypatch):
 
         def shutdown(self):
             closed.append(self.channel)
-            if links[self.channel]:
+            if close_failure[self.channel]:
+                close_failure[self.channel] = False
                 raise can.CanError("shutdown failed")
 
-    monkeypatch.setattr(_socketcan.can, "Bus", FakeBus)
+    monkeypatch.setattr(_socketcan, "open_bus", FakeBus)
     return register, opened, closed
 
 
@@ -129,6 +136,20 @@ def test_down_links_are_reported_but_never_opened(rig):
     assert opened == closed == ["can1"]
     report = discover_arms(DiscoveryConfig(channels=("can1",)))
     assert not report.failures
+
+
+def test_requested_non_can_and_missing_links_keep_distinct_diagnostics(rig):
+    register, opened, _ = rig
+    register("eth0", link_type=1)
+    register("can2", _joints("p7"))
+    report = discover_arms(DiscoveryConfig(channels=("eth0", "missing", "can2")))
+    assert opened == ["can2"]
+    assert [failure.code for failure in report.failures] == [
+        "not_can",
+        "interface_unavailable",
+    ]
+    assert not report.complete
+    assert report.verified_candidates[0].model == "p7"
 
 
 def test_later_same_side_is_not_hidden_and_explicit_channel_disambiguates(rig):
@@ -213,6 +234,15 @@ def test_conflicting_j6_and_j7_are_never_selected(rig):
         report.require_one()
 
 
+def test_buffered_reply_past_first_drain_batch_is_not_identity(rig):
+    register, _, _ = rig
+    queued = [_reply(0x321, b"\x00") for _ in range(32)]
+    # A previous A7lite probe's delayed J6 reply cannot identify this A7 bus.
+    queued.append(_reply(0x110042FD, bytes.fromhex("1670000000000000"), extended=True))
+    register("can0", _joints("a7"), backlog=queued)
+    assert discover_arms().require_one().model == "a7"
+
+
 def test_scan_deadline_cannot_return_an_apparently_unique_match(rig, monkeypatch):
     register, opened, closed = rig
     register("can0", _joints("p7"))
@@ -234,6 +264,27 @@ def test_probe_cleanup_failure_blocks_automatic_selection(rig):
     assert len(report.verified_candidates) == 1
     with pytest.raises(DiscoveryError, match="cleanup_failed"):
         report.require_one(side="right")
+    # The next connection reaps the failed handle before acquiring its own
+    # incompatible claim. No further discovery pass should be necessary.
+    claim = ChannelClaim("socketcan", "can0", ("native", "can0"))
+    claim.release()
+    assert closed == ["can0", "can1", "can0"]
+
+
+@pytest.mark.parametrize("error", [DeviceFaultError, QueueFullError])
+def test_native_probe_failure_is_scoped_to_channel(rig, error):
+    register, _, closed = rig
+
+    def fail(_request):
+        raise error("probe unavailable")
+
+    register("can0", fail)
+    register("can1", _joints("a7"))
+    report = discover_arms()
+    assert not report.complete
+    assert [(f.channel, f.code) for f in report.failures] == [("can0", "probe_failed")]
+    assert [c.channel for c in report.verified_candidates] == ["can1"]
+    assert closed == ["can0", "can1"]
 
 
 @pytest.mark.parametrize("value", [(), ("can0", "can0"), ("../can0",), ("",), "can0"])

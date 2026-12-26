@@ -14,6 +14,7 @@ from linkerbot_arm.arm.common.model import (
     VelocityState,
 )
 from linkerbot_arm.arm.h75 import CurrentState, H75Motor, H75MotorConfig
+from linkerbot_arm.arm.h75.consts import BRAKE_JOINT_INDICES
 from linkerbot_arm.arm.h75.motor import SensorType
 from linkerbot_arm.motion_timer import MotionTimer
 from tests.test_transport_frames import FakeDispatcher
@@ -23,6 +24,7 @@ from tests.test_transport_frames import FakeDispatcher
 def arm():
     bus = FakeDispatcher()
     obj = H75.__new__(H75)
+    obj._brake_count = len(BRAKE_JOINT_INDICES)
     obj._can_dispatcher = bus
     obj._motors = [H75Motor(mid, bus) for mid in range(61, 68)]
     for motor in obj._motors:

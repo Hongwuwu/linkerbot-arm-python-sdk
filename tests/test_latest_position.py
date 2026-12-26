@@ -87,7 +87,9 @@ def test_only_latest_unstarted_group_is_sent(model, feedback_hz, arm, monkeypatc
 
 
 @pytest.mark.parametrize("backend", ["dispatcher", "cantransport"])
-def test_started_batch_finishes_before_latest_successor(monkeypatch, backend):
+def test_started_batch_finishes_before_latest_successor(
+    monkeypatch, backend, virtual_drivers
+):
     name = f"arm-latest-{uuid.uuid4().hex}"
     dispatcher = (
         CANMessageDispatcher(name, "virtual")
@@ -97,20 +99,20 @@ def test_started_batch_finishes_before_latest_successor(monkeypatch, backend):
     arm = make_arm(A7, dispatcher)
     for motor in arm._motors:
         motor._enabled = True
-    send_name = "_dispatch_frame" if backend == "dispatcher" else "_dispatch"
-    original = getattr(dispatcher, send_name)
+    bus = (dispatcher if backend == "dispatcher" else virtual_drivers[name])._bus
+    original = bus.send
     sent = []
     entered, release = threading.Event(), threading.Event()
 
-    def block_second_axis(frame):
+    def block_second_axis(frame, **kwargs):
         if len(sent) == 1:
             entered.set()
             assert release.wait(1)
-        result = original(frame)
+        result = original(frame, **kwargs)
         sent.append(bytes(frame.data))
         return result
 
-    monkeypatch.setattr(dispatcher, send_name, block_second_axis)
+    monkeypatch.setattr(bus, "send", block_second_axis)
     try:
         arm.set_angles([0.1] * 7)
         first = dispatcher._last_target_receipt
@@ -119,7 +121,7 @@ def test_started_batch_finishes_before_latest_successor(monkeypatch, backend):
         middle = dispatcher._last_target_receipt
         arm.set_angles([0.3] * 7)
         last = dispatcher._last_target_receipt
-        assert middle.outcome is SendOutcome.SUPERSEDED
+        assert middle.result(timeout=1).outcome is SendOutcome.SUPERSEDED
         release.set()
         assert first.result(timeout=1).outcome is SendOutcome.DISPATCHED
         assert last.result(timeout=1).outcome is SendOutcome.DISPATCHED

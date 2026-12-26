@@ -37,7 +37,7 @@ def rig(request, monkeypatch, kinetix_module):
     def plan(*args, **kwargs):
         events.append(("plan", clock[0]))
         assert arm.is_moving()
-        assert arm._motion_timer._timer is None
+        assert arm._motion_timer._stream_active
         clock[0] += 0.08  # Previously consumed the early waypoint deadlines.
         for value in (0.01, 0.02, 0.03):
             yield SimpleNamespace(angles=[value] * 7)
@@ -63,7 +63,7 @@ def rig(request, monkeypatch, kinetix_module):
 
     def send(angles, **kwargs):
         assert arm.is_moving()
-        assert arm._motion_timer._timer is None
+        assert arm._motion_timer._stream_active
         events.append(("target", clock[0], angles[:]))
 
     arm._set_angles = Mock(side_effect=send)

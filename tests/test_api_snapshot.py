@@ -99,12 +99,17 @@ def test_pre_migration_api_snapshot_is_current() -> None:
         }
         if cls is A7lite:
             # Keep the frozen signatures; approve only the explicit additions.
+            assert "_check_motors" not in methods
             for name, signature in expected["methods"].items():
+                if name == "_check_motors":
+                    continue  # private pre-native startup fallback
                 assert methods[name] == signature, name
             assert methods.keys() - expected["methods"].keys() == {
+                "_initialize_native",
                 "_all_modes_are",
                 "_any_mode_is",
                 "_configure_modes",
+                "_cache_run_mode",
                 "_read_axis_run_mode",
                 "_write_axis_mode",
                 "_read_drive_states",
@@ -138,7 +143,10 @@ def test_pre_migration_api_snapshot_is_current() -> None:
             additions = {
                 "A7": {"_read_feedback", "set_angles", "set_decelerations"},
                 "A7Motor": {
+                    "_apply_initial_state",
+                    "_apply_scalar_startup",
                     "_query_enable_state",
+                    "_write_enable",
                     "_consume_poll",
                     "_prepare_angle",
                     "_send_checked",
@@ -156,10 +164,15 @@ def test_pre_migration_api_snapshot_is_current() -> None:
                     "_query_drive_state",
                     "_confirm_drive_state",
                     "_read_run_mode",
+                    "_apply_feedback",
+                    "_apply_initial_state",
                     "read_version",
                 },
                 "MotorV2": {
+                    "_apply_startup_target",
+                    "_apply_scalar_startup",
                     "_query_enable_state",
+                    "_write_enable",
                     "_poll_complete_state",
                     "_start_planned_polling",
                     "_probe_state_query",
@@ -187,6 +200,9 @@ def test_pre_migration_api_snapshot_is_current() -> None:
                 "DataRelay": {"try_request", "_register_notified_waiter"},
             }.get(cls.__name__, set())
             for name, signature in expected["methods"].items():
+                if name == "_check_motors" and cls in (A7, P7):
+                    assert name not in methods  # private pre-native startup fallback
+                    continue
                 if cls is MotorV2 and name == "_build_servo_frame":
                     # The upstream PTM fix replaces this private wire encoder.
                     # Keep the frozen baseline and all public signatures intact.

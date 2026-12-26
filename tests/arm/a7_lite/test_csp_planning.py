@@ -96,9 +96,7 @@ def test_line_validates_all_waypoints_before_one_is_sent(arm):
     assert points(arm)[-1] == pytest.approx([0.00002] * 7)
 
 
-def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(
-    arm, monkeypatch
-):
+def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(arm):
     entered, release = threading.Event(), threading.Event()
 
     def inverse(*a, **kw):
@@ -112,11 +110,6 @@ def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(
         assert entered.wait(1)
         with pytest.raises(StateError, match="external"):
             arm.set_csp_angles([0.01] * 7)
-        for motor in arm._motors:
-            monkeypatch.setattr(motor, "_query_drive_state", lambda: (True, 0))
-            monkeypatch.setattr(motor, "_read_run_mode", lambda: 5)
-        with pytest.raises(StateError, match="before changing control modes"):
-            arm.set_control_mode(ControlMode.PP)
         with pytest.raises(StateError, match="during an SDK motion"):
             arm.set_joint_limits([(-1, 1)] * 7)
         with pytest.raises(StateError, match="during an SDK motion"):

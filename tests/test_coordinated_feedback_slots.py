@@ -219,3 +219,73 @@ def test_pending_read_does_not_hold_position_slot(slot_clock):
     tick(clock, task, task.next_due + 2 * slots.interval_s)
     assert read.call_count == 1  # a second read cannot pile up
     slots.close()
+
+
+@pytest.mark.parametrize("layout", ["shared", "separate"])
+def test_stop_polling_cancels_queued_reads_but_not_other_fifo(layout):
+    import can
+
+    from tests.test_motion_batches import QueuedDispatcher
+
+    dispatcher = QueuedDispatcher()
+    motor = object()
+    slots = feedback_slots.FeedbackSlots(dispatcher, 1, [motor], layout=layout)
+    slots.start()
+    query = can.Message(arbitration_id=51, data=b"query")
+    other = can.Message(arbitration_id=51, data=b"config")
+
+    def read(_notify, deadline):
+        return dispatcher._submit_target_frames((query,), deadline_at_s=deadline)
+
+    task = slots.query_task(motor, read)
+    try:
+        receipt = task.begin(None, task.next_due)
+        dispatcher.send(other)
+        slots.close()
+        assert task.begin(None, task.next_due) is None
+        dispatcher._tx.drain()
+        assert receipt.outcome is SendOutcome.FAILED
+        assert dispatcher.sent == [other]
+    finally:
+        slots.close()
+        dispatcher._tx.close()
+
+
+def test_stop_in_progress_tracks_p7_query_admitted_before_receipt_publication():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from linkerbot_arm import P7
+    from tests.test_motion_batches import QueuedDispatcher, make_arm
+
+    dispatcher = QueuedDispatcher()
+    motor = make_arm(P7, dispatcher)._motors[-1]
+    slots = feedback_slots.FeedbackSlots(dispatcher, 1, [motor])
+    slots.start()
+    submitted, stopping = Event(), Event()
+
+    def read(_notify, deadline):
+        receipt = motor._poll_complete_state(1, deadline=deadline)
+        submitted.set()
+        assert stopping.wait(1)
+        return receipt
+
+    def stop():
+        with dispatcher._target_lock:
+            stopping.set()
+            slots.close()
+
+    task = slots.query_task(motor, read)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tick = pool.submit(task.begin, None, task.next_due)
+            assert submitted.wait(1)
+            pool.submit(stop).result(timeout=1)
+            receipt = tick.result(timeout=1)
+        dispatcher._tx.drain()
+        assert receipt is motor._feedback_query_receipt
+        assert receipt.outcome is SendOutcome.FAILED
+        assert not dispatcher.sent
+    finally:
+        slots.close()
+        dispatcher._tx.close()

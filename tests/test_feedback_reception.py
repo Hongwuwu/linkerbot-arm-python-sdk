@@ -95,19 +95,24 @@ def test_managed_queue_retains_route_receive_time(managed_connection, kind, mode
         # Block RX on an earlier frame, then queue measurements behind it.
         backend.emit(expected[0])
         assert entered.wait(1)
-        adapter._transport._receive_router._monotonic = lambda: 50.0
+        earliest = time.monotonic()
         for message in expected:
             backend.emit(message)
-        assert adapter._route.get_health().queue_depth == len(expected)
+        test_managed_can.wait_until(
+            lambda: adapter._route.get_health().queue_depth == len(expected)
+        )
+        latest = time.monotonic()
+        assert not release.wait(0.02)
         release.set()
         assert done.wait(1)
         sample = motor._feedback
-        assert (
+        received = (
             sample.angle_received_at,
             sample.velocity_received_at,
             sample.torque_received_at,
-        ) == (50.0, 50.0, 50.0)
-        assert not ArmFeedback((sample,), True).is_fresh(0.5, now=50.6)
+        )
+        assert all(earliest - 1e-4 <= t <= latest + 1e-4 for t in received)
+        assert not ArmFeedback((sample,), True).is_fresh(0.01)
     finally:
         release.set()
 

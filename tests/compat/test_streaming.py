@@ -44,7 +44,7 @@ def test_streaming_sends_angles_without_starting_a_motion_timer(arm):
     for motor, value in zip(arm._motors, accepted):
         assert motor.control_angle.angle == value
     assert not arm.is_moving()
-    assert arm._motion_timer._timer is None
+    assert not arm._motion_timer._stream_active
 
 
 @pytest.mark.parametrize(

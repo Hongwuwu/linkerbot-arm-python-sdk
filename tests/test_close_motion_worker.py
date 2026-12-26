@@ -193,7 +193,7 @@ def test_two_real_sigints_defer_bus_close_until_worker_restoration(
                 os.kill(os.getpid(), signal.SIGINT)
 
         def stop_bus():
-            events.append(['bus_closed', timer._worker_done.is_set()])
+            events.append(['bus_closed', not timer._stream_active])
             continuation.set()
 
         arm = SimpleNamespace(

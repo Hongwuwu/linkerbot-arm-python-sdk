@@ -1,83 +1,106 @@
 """Exercise mode transitions and validate complete commands before sending."""
 
 import struct
+import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import can
 import pytest
+from can.interfaces.virtual import VirtualBus
 
 from linkerbot_arm import A7lite, ControlMode, StateError, TimeoutError, ValidationError
+from linkerbot_arm._transport.can import ManagedCANDispatcher
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
 from linkerbot_arm.motion_timer import MotionTimer
 
 
 @pytest.fixture
-def device():
-    dispatcher = Mock()
-    arm = A7lite.__new__(A7lite)
-    arm._motors = [A7liteMotor(i, dispatcher) for i in range(61, 68)]
-    dispatcher.modes = dict.fromkeys(range(61, 68), 1)
-    dispatcher.states = dict.fromkeys(range(61, 68), 0)
-    dispatcher.faults = dict.fromkeys(range(61, 68), 0)
-    dispatcher.missing = set()
-    dispatcher.drop_running = set()
-    dispatcher.refuse_stop = set()
+def device(monkeypatch):
+    channel = f"lite-modes-{uuid.uuid4().hex}"
+    with (
+        VirtualBus(channel=channel) as peer,
+        ManagedCANDispatcher(channel, "virtual", "a7_lite", "left") as dispatcher,
+    ):
+        arm = A7lite.__new__(A7lite)
+        arm._can_dispatcher = dispatcher
+        arm._motors = [A7liteMotor(i, dispatcher) for i in range(61, 68)]
+        arm._closed = arm._polling = False
+        arm._control_modes = None
+        arm._kx = SimpleNamespace(get_joint_limits=lambda: [(-1.0, 1.0)] * 7)
+        arm._motion_timer = MotionTimer()
+        rig = SimpleNamespace(
+            modes=dict.fromkeys(range(61, 68), 1),
+            states=dict.fromkeys(range(61, 68), 0),
+            faults=dict.fromkeys(range(61, 68), 0),
+            missing=set(),
+            drop_running=set(),
+            drop_mode_readback=set(),
+            sent=[],
+        )
+        physical_send = VirtualBus.send
 
-    def send(message):
-        comm, mid = message.arbitration_id >> 24, message.arbitration_id & 0xFF
-        motor = arm._motors[mid - 61]
-        if comm == 24:
-            state, fault = dispatcher.states[mid], dispatcher.faults[mid]
-            if mid in dispatcher.missing or (
-                state == 2 and mid in dispatcher.drop_running
-            ):
-                return
-            motor._on_message(
-                can.Message(
-                    arbitration_id=(2 << 24)
-                    | (state << 22)
-                    | (fault << 16)
-                    | (mid << 8)
-                    | 0xFD,
-                    data=bytes.fromhex("80008000800000FA"),
+        def send(bus, message, *args, **kwargs):
+            result = physical_send(bus, message, *args, **kwargs)
+            if bus is peer:
+                return result
+            rig.sent.append(message)
+            comm, mid = message.arbitration_id >> 24, message.arbitration_id & 0xFF
+            if comm == 24:
+                state, fault = rig.states[mid], rig.faults[mid]
+                if mid not in rig.missing and not (
+                    state == 2 and mid in rig.drop_running
+                ):
+                    physical_send(
+                        peer,
+                        can.Message(
+                            arbitration_id=(2 << 24)
+                            | (state << 22)
+                            | (fault << 16)
+                            | (mid << 8)
+                            | 0xFD,
+                            data=bytes.fromhex("80008000800000FA"),
+                            is_extended_id=True,
+                        ),
+                    )
+            elif comm == 17:
+                register = struct.unpack_from("<H", message.data)[0]
+                assert register == 0x7005
+                if mid in rig.drop_mode_readback and rig.modes[mid] == 5:
+                    return result
+                physical_send(
+                    peer,
+                    can.Message(
+                        arbitration_id=(17 << 24) | (mid << 8) | 0xFD,
+                        data=struct.pack("<HHI", register, 0, rig.modes[mid]),
+                        is_extended_id=True,
+                    ),
                 )
-            )
-        elif comm == 17:
-            register = struct.unpack_from("<H", message.data)[0]
-            assert register == 0x7005
-            motor._on_message(
-                can.Message(
-                    arbitration_id=(17 << 24) | (mid << 8) | 0xFD,
-                    data=struct.pack("<HHI", register, 0, dispatcher.modes[mid]),
-                )
-            )
-        elif comm == 18 and message.data[:2] == b"\x05\x70":
-            dispatcher.modes[mid] = message.data[4]
-        elif comm == 3:
-            dispatcher.states[mid] = 2
-        elif comm == 4:
-            if mid not in dispatcher.refuse_stop:
-                dispatcher.states[mid] = 0
-            if message.data[0] == 1:
-                dispatcher.faults[mid] = 0
+            elif comm == 18 and message.data[:2] == b"\x05\x70":
+                rig.modes[mid] = message.data[4]
+            elif comm == 3:
+                rig.states[mid] = 2
+            elif comm == 4:
+                rig.states[mid] = 0
+                if message.data[0] == 1:
+                    rig.faults[mid] = 0
+            return result
 
-    dispatcher.send.side_effect = send
-    arm._control_modes = None
-    arm._kx = SimpleNamespace(get_joint_limits=lambda: [(-1.0, 1.0)] * 7)
-    arm._motion_timer = MotionTimer()
-    yield arm, dispatcher
-    arm._motion_timer.cancel()
+        monkeypatch.setattr(VirtualBus, "send", send)
+        try:
+            yield arm, rig
+        finally:
+            arm._motion_timer.cancel()
 
 
-def messages(dispatcher):
-    return [call.args[0] for call in dispatcher.send.call_args_list]
+def messages(rig):
+    return list(rig.sent)
 
 
 def enable_in_modes(arm, dispatcher, modes):
     arm.set_control_modes(modes)
     arm.enable()
-    dispatcher.send.reset_mock()
+    dispatcher.sent.clear()
 
 
 @pytest.mark.parametrize(
@@ -91,6 +114,7 @@ def enable_in_modes(arm, dispatcher, modes):
 def test_mit_protocol_golden_frames(device, values, arbitration_id, payload):
     arm, dispatcher = device
     arm._motors[0].set_mit(*values)
+    arm._motors[0]._target_receipt.result(timeout=1)
     (msg,) = messages(dispatcher)
     assert msg.arbitration_id == arbitration_id
     assert bytes(msg.data) == bytes.fromhex(payload)
@@ -128,7 +152,7 @@ def test_invalid_modes_do_not_stop_or_reconfigure_any_motor(device, modes, error
     arm, dispatcher = device
     with pytest.raises(error):
         arm.set_control_modes(modes)
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
     assert arm.control_modes is None
 
 
@@ -137,11 +161,11 @@ def test_enable_defaults_to_pp_or_preserves_selected_mode(device, mode):
     arm, dispatcher = device
     if mode is not None:
         arm.set_control_mode(mode)
-    dispatcher.reset_mock()
+    dispatcher.sent.clear()
     arm.enable()
     assert arm.control_modes == [mode or ControlMode.PP] * 7
     assert [m.arbitration_id >> 24 for m in writes(dispatcher)] == [3] * 7
-    dispatcher.reset_mock()
+    dispatcher.sent.clear()
     assert arm._enable_checked() is False
     arm.set_control_mode(mode or ControlMode.PP)
     assert not writes(dispatcher)
@@ -155,6 +179,24 @@ def test_active_mode_change_and_fault_clear_send_no_writes(device):
     with pytest.raises(StateError, match="before reset_error"):
         arm.reset_error()
     assert not writes(dispatcher)
+
+
+def test_change_mode_is_rejected_while_sdk_motion_is_active(device):
+    arm, dispatcher = device
+    arm._motion_timer.start(5.0)
+    with pytest.raises(StateError, match="before changing control modes"):
+        arm.set_control_mode(ControlMode.CSP)
+    assert not writes(dispatcher)
+
+
+def test_explicit_mode_switch_reports_missing_readback(device):
+    arm, dispatcher = device
+    dispatcher.drop_mode_readback.add(63)
+    with pytest.raises(TimeoutError):
+        arm.set_control_mode(ControlMode.CSP)
+    assert arm.control_modes[1] is ControlMode.CSP
+    assert arm.control_modes[2] is None
+    assert [m.arbitration_id & 255 for m in writes(dispatcher)] == [61, 62, 63]
 
 
 def test_explicit_clear_while_stopped_and_missing_state(device):
@@ -174,12 +216,27 @@ def test_explicit_clear_while_stopped_and_missing_state(device):
     ] * 7
 
 
-def test_drive_state_query_requires_new_report_in_same_clock_tick(device, monkeypatch):
+def test_standalone_drive_state_query_requires_new_report_in_same_clock_tick(
+    monkeypatch,
+):
     from linkerbot_arm._transport.reception import reception_time
     from linkerbot_arm.arm.a7_lite import motor as lite_motor
 
-    arm, dispatcher = device
-    motor = arm._motors[0]
+    dispatcher = Mock()
+    motor = A7liteMotor(61, dispatcher)
+    state = 0
+
+    def report(_):
+        if state is not None:
+            motor._on_message(
+                can.Message(
+                    arbitration_id=(2 << 24) | (state << 22) | (61 << 8) | 0xFD,
+                    data=bytes.fromhex("80008000800000FA"),
+                    is_extended_id=True,
+                )
+            )
+
+    dispatcher.send.side_effect = report
     tick = lite_motor.time.monotonic()
     wall_clock = lite_motor.time.time
     monkeypatch.setattr(
@@ -187,9 +244,9 @@ def test_drive_state_query_requires_new_report_in_same_clock_tick(device, monkey
     )
     with reception_time(tick):
         assert motor._query_drive_state(timeout_s=0) == (False, 0)
-        dispatcher.states[61] = 2
+        state = 2
         assert motor._query_drive_state(timeout_s=0) == (True, 0)
-        dispatcher.missing.add(61)
+        state = None
         with pytest.raises(TimeoutError, match="Motor 61 drive state"):
             motor._query_drive_state(timeout_s=0)
 
@@ -228,7 +285,7 @@ def test_streaming_requires_matching_explicit_mode(device, method, kwargs):
     arm, dispatcher = device
     with pytest.raises(StateError):
         getattr(arm, method)([0.0] * 7, **kwargs)
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
 
 
 def test_mit_rejects_legacy_register_angle_command(device):
@@ -236,7 +293,7 @@ def test_mit_rejects_legacy_register_angle_command(device):
     arm._control_modes = [ControlMode.MIT] + [ControlMode.PP] * 6
     with pytest.raises(StateError):
         arm._set_angles([0.0] * 7)
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
 
 
 @pytest.mark.parametrize("bad", [-0.1, 33.1, float("nan"), float("inf")])
@@ -244,7 +301,7 @@ def test_invalid_last_csp_speed_sends_no_partial_command(device, bad):
     arm, dispatcher = device
     with pytest.raises(ValidationError):
         arm.set_limit_spds([2.0] * 6 + [bad])
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
 
 
 @pytest.mark.parametrize(
@@ -271,7 +328,7 @@ def test_invalid_last_mit_joint_sends_no_partial_command(device, field, bad):
     values[field][-1] = bad
     with pytest.raises(ValidationError):
         arm.set_mits(**values, check_limits=False)
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
 
 
 def test_csp_stream_and_speed_limit_use_separate_registers(device):
@@ -279,6 +336,7 @@ def test_csp_stream_and_speed_limit_use_separate_registers(device):
     enable_in_modes(arm, dispatcher, [ControlMode.CSP] * 7)
     arm.set_limit_spds([2.0] * 7)
     arm.set_csp_angles([0.25] * 7)
+    arm._can_dispatcher._last_target_receipt.result(timeout=1)
     assert arm.get_limit_spds() == [2.0] * 7
     assert [struct.unpack("<HHf", bytes(m.data)) for m in messages(dispatcher)] == (
         [(0x7017, 0, 2.0)] * 7 + [(0x7016, 0, 0.25)] * 7
@@ -293,7 +351,7 @@ def test_mixed_stream_enforces_joint_limits_before_any_send(device):
     )
     with pytest.raises(ValidationError):
         arm.stream_joint_targets([0.0] * 6 + [1.1])
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1e100, "invalid"])
@@ -306,4 +364,4 @@ def test_invalid_float32_target_never_partially_sends(device, bad, method):
     enable_in_modes(arm, dispatcher, modes)
     with pytest.raises(ValidationError):
         getattr(arm, method)([0.0] * 6 + [bad], check_limits=False)
-    dispatcher.send.assert_not_called()
+    assert not dispatcher.sent

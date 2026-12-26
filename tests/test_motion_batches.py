@@ -10,7 +10,7 @@ import can
 import pytest
 from linkerbot_transport import SendReceipt, TransmitArbiter, TransmitMode
 
-from linkerbot_arm import A7, P7, A7lite, StateError, TimeoutError, ValidationError
+from linkerbot_arm import A7, P7, A7lite, TimeoutError, ValidationError
 from linkerbot_arm._transport.can import ManagedCANDispatcher
 from linkerbot_arm._transport.targets import TargetQueueMixin
 from linkerbot_arm.arm.a7.motor import A7Motor, SensorType
@@ -292,7 +292,9 @@ def test_p7_heartbeat_is_ordered_with_concurrent_targets():
 
 
 @pytest.mark.parametrize("backend", ["dispatcher", "cantransport"])
-def test_real_backends_share_atomic_admission_and_close_cleanly(monkeypatch, backend):
+def test_real_backends_share_atomic_admission_and_close_cleanly(
+    monkeypatch, backend, virtual_drivers
+):
     cls = CANMessageDispatcher if backend == "dispatcher" else ManagedCANDispatcher
     monkeypatch.setattr(cls, "SEND_QUEUE_SIZE", 8)
     name = "arm-batch-" + uuid.uuid4().hex
@@ -303,14 +305,15 @@ def test_real_backends_share_atomic_admission_and_close_cleanly(monkeypatch, bac
     )
     arm = make_arm(A7, dispatcher)
     started, release = threading.Event(), threading.Event()
-    dispatch = dispatcher._tx._dispatch
+    bus = (dispatcher if backend == "dispatcher" else virtual_drivers[name])._bus
+    dispatch = bus.send
 
-    def blocked(message):
+    def blocked(message, **kwargs):
         started.set()
         assert release.wait(2)
-        return dispatch(message)
+        return dispatch(message, **kwargs)
 
-    dispatcher._tx._dispatch = blocked
+    monkeypatch.setattr(bus, "send", blocked)
     try:
         dispatcher.send(can.Message(arbitration_id=1))
         assert started.wait(1)
@@ -323,7 +326,7 @@ def test_real_backends_share_atomic_admission_and_close_cleanly(monkeypatch, bac
     finally:
         release.set()
         dispatcher.stop()
-    assert dispatcher._tx._worker is None
+    assert not dispatcher._tx.get_health().running
     with pytest.raises(RuntimeError):
         arm._set_angles([0.1] * 7)
 
@@ -339,6 +342,7 @@ def test_invalid_age_budget_rejected(budget):
 
 
 def test_unsupported_transport_source_fails_before_opening_can(monkeypatch):
+    from linkerbot_arm import StateError
 
     monkeypatch.delattr(TransmitArbiter, "submit_fifo_batch")
     monkeypatch.setattr(
@@ -459,3 +463,22 @@ def test_legacy_close_interrupts_backend_before_retrying_transmit_join(monkeypat
     finally:
         release.set()
         dispatcher.stop()
+
+
+def test_failed_position_receipt_allows_reentrant_read_from_another_thread():
+    from linkerbot_arm._transport.feedback_slots import _PositionReceipt
+    from linkerbot_arm.exceptions import CANError
+
+    receipt = _PositionReceipt(1)
+    error = CANError("not sent")
+    seen = []
+
+    def completed(future):
+        reader = threading.Thread(target=lambda: seen.append(future.failure()))
+        reader.start()
+        reader.join(1)
+        assert not reader.is_alive()
+
+    receipt.add_done_callback(completed)
+    receipt.seal(error)
+    assert seen == [error]

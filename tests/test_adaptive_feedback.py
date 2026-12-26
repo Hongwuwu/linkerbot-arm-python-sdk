@@ -261,16 +261,17 @@ def test_default_v1_polling_validates_mode_and_complete_reply(
 
 
 @pytest.mark.parametrize("respond", [True, False])
-def test_p7_v2_default_probes_fa_without_position_command(monkeypatch, respond):
-    motor = MotorV2(66, Mock())
+def test_p7_v2_default_probes_fa_without_position_command(respond):
+    bus = Mock()
+    motor = MotorV2(66, bus)
     sent = []
 
-    def send(data):
-        sent.append(data)
+    def send(message):
+        sent.append(bytes(message.data))
         if respond:
             motor._on_feedback_frame(bytes.fromhex("0080187ff7ff0013"))
 
-    monkeypatch.setattr(motor, "_send_control", send)
+    bus.send.side_effect = send
     if respond:
         motor._probe_state_query()
     else:
