@@ -1,71 +1,73 @@
 # LinkerBot Arm Python SDK
 
-[English](README.md) | 简体中文
+[English](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/README.md) | 简体中文
 
 用于 **A7、A7lite、P7、H75** 机械臂的 Python SDK，支持关节控制、状态读取和正逆运动学。
-A7lite 支持 MIT/CSP、逐关节模式与混合控制，见 [控制模式](docs/zh/src/reference/a7lite/README.md#控制模式)。
+A7lite 支持 MIT/CSP、逐关节模式与混合控制，见 [控制模式](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/a7lite/README.md#控制模式)。
 Python 3.10+；发行包名为 `linkerbot-arm`，导入名为 `linkerbot_arm`。
-四款机械臂默认使用 `CANTransport`；设置 `LINKERBOT_ARM_TRANSPORT=dispatcher`
-可显式使用低层后端。见 [后端选择](docs/TRANSPORT.md)。
+四款机械臂的内置 CAN 通道统一使用 C++ Transport，Python 构造、控制和轮询调用不变。
+无需设置后端环境变量。
+
+请先完成探测，再打开臂和手。同一进程内通道配置一致时共用一个句柄、读线程和写线程。
+关闭一个设备不会断开另一个。C++ 负责反馈轮询、P7 腕部心跳保持和预装的 SDK 位置轨迹调度。
+联合反馈达到 100 Hz 时，A7、A7lite 和 P7 的每轴时隙用于发位置帧或补读，H75 读写时隙独立。
+配套 Transport 安装包内的 C++ `ArmDevice` 统一管理型号布局、路由、驱动协议、启动检查、反馈缓存和轮询，
+包括 A7lite 的 MIT/PP/CSP 混合目标、P7 腕部增益和 H75 逐轴换算。
+Python 发布接口对象并接收应用输入。独立电机接口继续支持自定义 dispatcher。
+实际观测间隔仍受 Python 调度、总线负载和驱动延迟影响。
+若臂手的标准帧发送 ID 冲突，原生后端会拒绝打开后接入的设备。
+A7、H75 和 P7 的右臂使用 51–57，左臂使用 61–67。P7 的 J6、J7 还会使用
+`0x600 + 电机 ID`。A7lite 仅使用扩展帧。
 
 ## 安装
 
-Arm 1.1.0 发布到 PyPI 后，安装正式版：
+在 Python 3.10+ 虚拟环境中安装：
 
 ```bash
-python -m pip install "linkerbot-arm[kinetix]==1.1.0"
+python -m pip install "linkerbot-arm[kinetix]"
+```
+
+pip 会同时安装 Transport。有匹配平台的 Transport wheel 时，无需本地编译或准备 C++ 源码。
+从本地文件安装 2.0.0 时，将配套的 Arm 和 Transport wheel 放在 `./wheels`，执行：
+
+```bash
+python -m pip install --find-links ./wheels "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
 python -m pip check
 ```
 
-SDK 基础依赖为 NumPy >=1.24、SciPy >=1.10、Pydantic 2.x，以及
-`linkerbot-transport[can]`。源码仓库为
-[linker-bot/linkerbot-arm-python-sdk](https://github.com/linker-bot/linkerbot-arm-python-sdk)，
-默认分支为 `main`；发行包为 `linkerbot-arm`，导入为 `linkerbot_arm`。
-从 GitHub 获取并安装源码：
+详细环境配置见[安装指南](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/INSTALLATION.md)。
 
-```bash
-git clone --branch main https://github.com/linker-bot/linkerbot-arm-python-sdk.git
-cd linkerbot-arm-python-sdk
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[kinetix]'
-```
-
-详细环境配置见[安装指南](docs/INSTALLATION.md)。
-
-四款机械臂的构造函数均需要 Pinocchio；当前验证基线为 Pinocchio 4.1.0。
+四款型号构造时均需要 Pinocchio。当前验证基线为 Pinocchio 4.1.0。
 `kinetix` extra 声明 `pin>=4.1.0`，只负责 pip 安装依赖，不开关 SDK 的运动学功能。
-已有兼容 Pinocchio 时可安装基础包 `python -m pip install -e .`。
-ROS2 Jazzy 的已验证组合和独立部署锁见 [ROS2 接入](docs/ROS2.md)；
+已有兼容 Pinocchio 时可安装基础包 `python -m pip install linkerbot-arm`。
+ROS2 Jazzy 的已验证组合和独立部署锁见 [ROS2 接入](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/ROS2.md)；
 ROS2 环境使用基础包及兼容的系统 Pinocchio。
 
 ## 快速开始
 
-先完成 [CAN 配置](docs/zh/src/reference/can.md)，连接并上电机械臂：
+先完成 [CAN 配置](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/can.md)，连接并上电机械臂：
 
 ```python
-from linkerbot_arm import A7, PollingPlan
+from linkerbot_arm import A7
 
 with A7(side="left", interface_name="can0") as arm:
-    arm.start_polling(PollingPlan(joint_state_hz=100, temperature_hz=1))
-    previous = arm.get_snapshot()
-    sample = arm.wait_for_snapshot(previous, timeout=0.1)
-    if sample.snapshot_sequence != previous.snapshot_sequence and sample.angles is not None:
-        print(sample.angles, sample.measured_speeds, sample.torques)
+    print(arm.get_angles())  # 七个关节角，单位 rad
+    print(arm.get_pose())  # TCP 位姿
 ```
 
 使用 A7lite、P7 或 H75 时，将 `A7` 换成对应类；右臂使用 `side="right"`。
 构造时会打开 CAN、检查电机并读取初始状态，`with` 退出时关闭连接。
+
 P7 提供七轴关节位置控制。J1–J5 使用 PP，J6–J7 在驱动器内部使用 P-T-M 跟踪位置，力矩前馈默认是 0 N·m。
 `get_torques()` 返回驱动器回报的关节力矩（N·m）。SDK 不提供整臂关节力矩控制或末端力控接口。
 
 构造 P7 时会检查 J6–J7 的 P-T-M 模式，必要时进入 Rest 并写入、保存 Flash；模式已正确时跳过写入。
-运动前须显式设置速度和加速度，详见 [P7 API](docs/zh/src/reference/p7/README.md)。
+运动前须显式设置速度和加速度，详见 [P7 API](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/p7/README.md)。
 
-`set_angles()` 直接提交七轴目标，不做 SDK 轨迹规划；`move_j()` 规划到关节终点；
-`move_p()` 规划到末端终点，不保证走直线；`move_l()` 要求末端走直线。
-上例只读取反馈；等待超时时快照序号不变。软件急停后用 `resume()` 显式恢复，
-不会重放旧目标或回零。见[迁移说明](docs/MIGRATION.md)。
+P7 的 `move_j()` / `move_p()` 使用主机关节加减速轨迹；外部 `_set_angles()` 自动限速、限加速度，
+首次调用保持反馈位置，需要持续周期输入才能趋向目标。`blocking=False` 仍同步发送整段轨迹。
+A7lite 软件停止持续锁存，显式 `enable()` 或成功完成 PP `home()` 后才恢复。
+`close()` 等待运动参数恢复后关闭 CAN，不自动失能。具体兼容变化见[迁移说明](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/MIGRATION.md#运动与停止行为)。
 
 H75 支持 PP/CSP 与前两关节抱闸，电流通过 `get_currents()` 返回，扭矩暂不可用。
 默认缩放参数沿用上游已测试分支，使用前应核对型号与固件。
@@ -79,23 +81,16 @@ from linkerbot_arm.arm import State, WayPoint
 
 ## 文档
 
-- [安装与环境配置](docs/INSTALLATION.md)
-- [A7 API](docs/zh/src/reference/a7/README.md)
-- [A7lite API](docs/zh/src/reference/a7lite/README.md)
-- [P7 API](docs/zh/src/reference/p7/README.md)
-- [H75 API](docs/zh/src/reference/h75/README.md)
-- [CAN 接口](docs/zh/src/reference/can.md)
-- [CAN 后端选择与故障恢复](docs/TRANSPORT.md)
-- [反馈新鲜度与轻量状态接口](docs/FEEDBACK.md)
-- [ROS2 接入](docs/ROS2.md)
-- [从旧 SDK 迁移](docs/MIGRATION.md)
-- [版本变更](CHANGELOG.md)
+- [安装与环境配置](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/INSTALLATION.md)
+- [A7 API](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/a7/README.md)
+- [A7lite API](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/a7lite/README.md)
+- [P7 API](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/p7/README.md)
+- [H75 API](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/h75/README.md)
+- [CAN 接口](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/can.md)
+- [CAN 后端选择与故障恢复](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/TRANSPORT.md)
+- [反馈新鲜度与轻量状态接口](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/FEEDBACK.md)
+- [ROS2 接入](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/ROS2.md)
+- [从旧 SDK 迁移](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/MIGRATION.md)
+- [版本变更](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/CHANGELOG.md)
 
-项目专属的开发与测试说明见[开发检查](DEVELOPMENT.md)。
-
-## 贡献与许可证
-
-欢迎用中文或英文参与贡献，请遵循[Linkerbot 贡献指南](https://github.com/linker-bot/.github/blob/main/CONTRIBUTING.md)。
-安全问题请按[组织安全策略](https://github.com/linker-bot/.github/blob/main/SECURITY.md)私下报告。
-
-本项目采用 [MIT 许可证](LICENSE)。
+开发、测试和贡献方式见[贡献指南](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/CONTRIBUTING.md)。

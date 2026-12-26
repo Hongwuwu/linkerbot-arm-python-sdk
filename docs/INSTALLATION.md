@@ -6,23 +6,10 @@ SDK 需要 Python 3.10+、NumPy 1.24+、SciPy 1.10+、Pydantic 2.x，
 以及 `linkerbot-transport[can]`。A7、A7lite、P7、H75 构造时均需要 Pinocchio。
 这些是通用 SDK 的最低依赖；当前运动学验证基线为 Pinocchio 4.1.0。
 
-## 获取源码
-
-源码仓库为 [linker-bot/linkerbot-arm-python-sdk](https://github.com/linker-bot/linkerbot-arm-python-sdk)，
-默认分支为 `main`。仓库和 transport 源码依赖均通过 GitHub HTTPS 获取。新建 checkout：
-
-```bash
-git clone --branch main https://github.com/linker-bot/linkerbot-arm-python-sdk.git
-cd linkerbot-arm-python-sdk
-```
-
-已有本地 checkout 可继续使用原目录名，只需将 `origin` 更新为上述地址，并切换、
-同步 `main`。目录改名不影响安装：发行包仍为 `linkerbot-arm`，Python 导入仍为 `linkerbot_arm`。
-
 ## 独立 Python 环境
 
 以下是安装 PyPI Pinocchio 的独立环境路线。在未加载 ROS2 `setup.bash` 的终端中，
-从 arm 仓库目录创建并激活环境：
+创建并激活环境：
 
 ```bash
 python3 -m venv .venv
@@ -32,27 +19,43 @@ source .venv/bin/activate
 用于 PyPI Pinocchio 的独立 venv 仍会读取终端已有的 `PYTHONPATH` 和动态库搜索路径；已加载的 ROS 环境可能
 让 Python 3.13 误读 Jazzy 的 Python 3.12 扩展。安装后检查下面的解释器和模块路径。
 
-发布后推荐按版本安装；Arm 会自动解析 `linkerbot-transport[can]>=1.0.1,<2.0.0`：
+在支持的平台上执行以下命令。pip 会自动安装配套的 Transport wheel，不需要 SSH、C++ 源码或编译器。
 
 ```bash
-python -m pip install "linkerbot-arm[kinetix]==1.1.0"
-python -m pip check
+python -m pip install "linkerbot-arm[kinetix]"
 ```
 
-开发时在源码根目录执行 `python -m pip install -e '.[kinetix]'`。
+从本地文件安装 2.0.0 时，将配套的 Arm 和 Transport wheel 放在 `./wheels`，改用：
+
+```bash
+python -m pip install --find-links ./wheels "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
+```
 
 `kinetix` extra 声明 `pin>=4.1.0`，Python 模块名为 `pinocchio`；它只负责 pip 安装依赖，
 不启用或禁用 SDK 的运动学功能。
-如果环境已提供兼容的 Pinocchio，可安装基础包 `python -m pip install -e .`。
+如果环境已提供兼容的 Pinocchio，省略命令中的 `[kinetix]`，安装基础包。
 如果已有库来自 ROS APT，且 Python 与该 ROS 发行版匹配，可先加载对应 `setup.bash`，
 再使用能读取这些系统包的环境安装基础 SDK；具体方法见 [ROS2 接入](ROS2.md)。
 Windows 使用 Conda 的 `pinocchio` 包，并在相同环境中安装基础 SDK。
-ROS2 的系统依赖组合见 [ROS2 接入](ROS2.md)。
 
 独立 Python 环境的 PyPI Pinocchio 4.1.0 依赖 cmeel-boost 1.90，后者要求 NumPy >=2。
 该组合可与匹配的 SciPy 一起使用；不要将 ROS 的 NumPy 1.x 部署约束用于 `[kinetix]` 安装。
 `constraints/ros2.txt` 保留已测的 NumPy 1.x、SciPy <1.14 范围，
 `constraints/ros-jazzy.txt` 固定已验证的 Jazzy 部署版本；它们均不改变通用 SDK 的最低依赖。
+
+## 从源码开发
+
+仅修改 Arm Python 时也可使用预编译的 Transport wheel。在 Arm 仓库根目录运行：
+
+```bash
+python -m pip install --find-links ./wheels -e ".[kinetix]"
+```
+
+[requirements/transport.txt](../requirements/transport.txt) 供需要单独安装 Transport 的脚本使用，
+版本范围与项目依赖一致（`>=2.0.0,<3`）。无需强制重装或跳过依赖检查。
+需要一并修改 C++ 时，先按配套 Transport 仓库的源码指南准备相同版本的原生依赖，
+再运行 `python -m pip install -e "../linkerbot-transport[can]" -e ".[kinetix]"`。
+不要混用 1.x 的 Transport 仓库或 wheel 与 2.x SDK。
 
 ## 检查安装
 
@@ -73,15 +76,14 @@ python -c "from linkerbot_arm.arm.kinetix import ArmKinetix; print(ArmKinetix.fr
 python -m pip check
 ```
 
-八份左右臂 URDF 随安装包提供，无需设置额外资源路径。
+A7、A7lite、P7 和 H75 的左右 URDF 均随安装包提供，无需设置额外资源路径。
 完成安装后，按 [CAN 接口配置](zh/src/reference/can.md)连接硬件。
-四种型号默认使用 `CANTransport`，无需设置环境变量；如需低层后端，在启动应用前设置
-`LINKERBOT_ARM_TRANSPORT=dispatcher`。详见 [后端选择与故障恢复](TRANSPORT.md)。
+内置 CAN 统一使用原生后端，无需额外配置。详见[通道与故障恢复](TRANSPORT.md)。
 
 ## 与 hand SDK 共用环境
 
-arm 和 hand 使用同一份最新 transport，无需为两个 SDK 分别安装 transport。
-已有本地 transport checkout 时，也可在同一环境中执行
-`python -m pip install -e '/path/to/linkerbot-transport[can,canfd]'`，再安装两个 SDK。
+Arm 和 Hand 共用 Transport，应一起升级到 2.x。可用
+`python -m pip install "linkerbot-arm[kinetix]" linkerbot-hand`。
+从本地安装 2.0.0 时，将配套的 Hand wheel 也放进 `./wheels`，在本地 wheel 安装命令末尾追加
+`"linkerbot-hand==2.0.0"`。
 安装后运行 `python -m pip check`，并确认 `linkerbot_arm`、`linkerbot_hand` 都能导入。
-导入检查不连接硬件；缺少整组准入能力的旧 transport 源码仍会在打开臂的 CAN 前报错。

@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+### Changed
+
+- Use the native ArmDevice runtime for A7, A7lite, P7 and H75 startup, feedback, polling and motion. Existing Python constructors, commands and polling interfaces retain their usage.
+- Share the CAN channel with compatible Hand sessions. Opening a device with conflicting standard transmit IDs fails before sending commands.
+
+### Fixed
+
+- Reject invalid enable states and non-finite startup parameters, and ignore malformed H75 temperature frames.
+- Use the latest complete seven-axis feedback at startup while keeping commanded targets separate from measured values.
+- Allow scalar drives to use the remaining shutdown deadline when confirming a disable command.
+
+### Migration
+
+- Install a matching full `linkerbot-transport[can]>=2.0.0,<3` wheel. Upgrade Hand to 2.x as well if it shares the same environment. Continue using `linkerbot-arm[kinetix]` to install Pinocchio through pip on supported platforms.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added
