@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import ParamSpec, TypeVar
 
-from linkerbot_transport.errors import TransportError
+from linkerbot_transport.errors import LinkerbotError as TransportLinkerbotError
 from linkerbot_transport.errors import ValidationError as TransportValidationError
 
 from linkerbot_arm.exceptions import CANError, LinkerbotError, ValidationError
@@ -22,7 +22,7 @@ def arm_errors() -> Iterator[None]:
         raise
     except TransportValidationError as error:
         raise ValidationError(*error.args) from error
-    except TransportError as error:
+    except TransportLinkerbotError as error:
         raise CANError(*error.args) from error
 
 

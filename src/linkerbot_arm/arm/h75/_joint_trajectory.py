@@ -1,7 +1,6 @@
 """Synchronized rest-to-rest CSP points, with no drive profile writes."""
 
-import math
-
+from linkerbot_arm.arm.common import _native_planning as native
 from linkerbot_arm.arm.common._joint_trajectory import plan_synchronized_joints
 from linkerbot_arm.arm.common._motion import validate_target
 from linkerbot_arm.exceptions import ValidationError
@@ -35,12 +34,10 @@ def joint_profiles(arm, *, max_velocity=None, acceleration=None, deceleration=No
             )
         except TypeError as error:
             raise ValidationError(f"{name} must be a scalar or seven values") from error
-        if len(values) != count or any(
-            isinstance(v, bool)
-            or not isinstance(v, (int, float))
-            or not math.isfinite(v)
-            or not 0 < v <= getattr(m.config, attr)
-            for v, m in zip(values, arm._motors)
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in values
+        ) or not (
+            native.valid_profile(values, [getattr(m.config, attr) for m in arm._motors])
         ):
             raise ValidationError(
                 f"{name} requires seven finite positive values within motor configuration bounds"

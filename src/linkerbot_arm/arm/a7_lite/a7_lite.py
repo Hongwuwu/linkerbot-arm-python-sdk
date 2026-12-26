@@ -1,24 +1,19 @@
 import copy
 import functools
 import logging
-import math
-import struct
 import threading
 import time
-import warnings
 from contextvars import ContextVar
 from typing import Literal
 
 import can
-import numpy as np
-from linkerbot_transport import SendOutcome
-from scipy.spatial.transform import Rotation as R
+from linkerbot_transport import _native
 
-from linkerbot_arm._transport import arm_dispatcher, close_arm, exit_arm
+from linkerbot_arm._transport import arm_dispatcher, close_arm, exit_arm, protocol
+from linkerbot_arm._transport.protocol import checked
 from linkerbot_arm._transport.targets import (
     ArmMotionQueueMixin,
     TargetQueueMixin,
-    send_checked,
     start_feedback_slots,
     stop_feedback_slots,
     submit_position_targets,
@@ -31,47 +26,40 @@ from linkerbot_arm.arm.a7_lite.consts import (
     MAX_VELOCITY,
     MIN_ACCELERATION,
     MIN_VELOCITY,
-    MIT_HOLD_KD,
-    MIT_HOLD_KP,
-    MIT_KD_MAX,
-    MIT_KD_MIN,
-    MIT_KP_MAX,
-    MIT_KP_MIN,
-    MIT_P_MAX,
-    MIT_P_MIN,
-    MIT_T_MAX,
-    MIT_T_MIN,
-    MIT_V_MAX,
-    MIT_V_MIN,
     MOVE_L_DEFAULT_ACCELERATION,
     MOVE_L_DEFAULT_ANGULAR_ACCELERATION,
     MOVE_L_DEFAULT_MAX_ANGULAR_VELOCITY,
     MOVE_L_DEFAULT_MAX_VELOCITY,
-    MOVE_L_MAX_ACCELERATION,
-    MOVE_L_MAX_ANGULAR_ACCELERATION,
-    MOVE_L_MAX_MAX_ANGULAR_VELOCITY,
-    MOVE_L_MAX_MAX_VELOCITY,
 )
 from linkerbot_arm.arm.common import ControlMode, Pose, State
+from linkerbot_arm.arm.common import _lifecycle as life
+from linkerbot_arm.arm.common import _native_planning as planning
 from linkerbot_arm.arm.common._diagnostics import describe_motor
-from linkerbot_arm.arm.common._discovery import check_motors
+from linkerbot_arm.arm.common._discovery import raise_missing_motors
 from linkerbot_arm.arm.common._joint_trajectory import plan_synchronized_joints
-from linkerbot_arm.arm.common._lifecycle import disable_motors
-from linkerbot_arm.arm.common._linear_trajectory import plan_bounded_linear
+from linkerbot_arm.arm.common._linear_trajectory import (
+    check_line_rates,
+    line_start,
+    plan_bounded_linear,
+)
 from linkerbot_arm.arm.common._motion import (
     joint_duration,
     point_duration,
+    poses_close,
+    prepared_batch,
     trapezoidal_duration,
     validate_target,
 )
+from linkerbot_arm.arm.common._motion import position_targets as _position_targets
 from linkerbot_arm.arm.common._stream import (
     plan_linear,
     stream_positions,
     stream_targets,
     wait_target_delivery,
+    write_owned_profile,
 )
-from linkerbot_arm.comm import CanInterface, CANMessageDispatcher
-from linkerbot_arm.enable_state import _confirm_enable, _EnableInterrupted, _warn_enable
+from linkerbot_arm.comm import CanInterface
+from linkerbot_arm.enable_state import _EnableInterrupted, _warn_enable
 from linkerbot_arm.exceptions import (
     StateError,
     TimeoutError,
@@ -81,14 +69,12 @@ from linkerbot_arm.exceptions import (
 )
 from linkerbot_arm.feedback import ArmFeedback, read_feedback
 from linkerbot_arm.motion_timer import CancellableHomeMixin, MotionTimer
-from linkerbot_arm.periodic import PeriodicTask, scheduler_for
-from linkerbot_arm.polling import PollingPlan, _validate_polling_plan
+from linkerbot_arm.polling import PollingPlan, _feedback_plan
 from linkerbot_arm.snapshot import _ArmSnapshotMixin
 
-from .motor import _REPORT_OFF, A7liteMotor
+from .motor import A7liteMotor
 
 logger = logging.getLogger(__name__)
-_CSP_START_TOLERANCE_RAD = 0.01
 
 
 class _PollingUnsupported(StateError):
@@ -98,13 +84,57 @@ class _PollingUnsupported(StateError):
 def _validate_register_angle(index: int, angle: float) -> None:
     """Reject invalid float32 targets before any joint in the batch is sent."""
     try:
-        if not math.isfinite(angle):
-            raise ValueError("non-finite angle")
-        struct.pack("<f", angle)
-    except (TypeError, ValueError, OverflowError, struct.error) as exc:
+        checked(_native.arm_validate_target, (angle,), None)
+    except (ValidationError, TypeError, ValueError, OverflowError) as exc:
         raise ValidationError(
             f"Joint {index} angle must be a finite float32 value"
         ) from exc
+
+
+def _mixed_targets(arm, positions, velocities, kps, kds, torques, check_limits):
+    n = len(arm._motors)
+    if velocities is None:
+        velocities = [0.0] * n
+    if torques is None:
+        torques = [0.0] * n
+    for name, values in (
+        ("positions", positions),
+        ("velocities", velocities),
+        ("kps", kps),
+        ("kds", kds),
+        ("torques", torques),
+    ):
+        if len(values) != n:
+            raise ValueError(f"{name} count must be {n}, got {len(values)}")
+    limits = arm._kx.get_joint_limits() if check_limits else None
+    if check_limits and (limits is None or len(limits) != n):
+        raise StateError("Joint limit count must match the joint count")
+    mit = tuple(
+        (v, kp, kd, t) if mode == ControlMode.MIT else None
+        for mode, v, kp, kd, t in zip(arm._control_modes, velocities, kps, kds, torques)
+    )
+    state = arm._native_feedback
+    if state is not None:
+        try:
+            frames = checked(state.encode_targets, positions, limits, mit)
+        except (TypeError, OverflowError) as error:
+            raise ValidationError(
+                "Mixed joint target values must be finite numbers"
+            ) from error
+        return prepared_batch(arm._motors, positions, frames, extended=True, mit=mit)
+
+    # Injected transports retain their individual motor hooks. Validation
+    # still occurs for the entire batch before preparing the first frame.
+    checked(_native.arm_validate_target, positions, limits)
+    for i, fields in enumerate(mit):
+        if fields is not None:
+            arm._validate_mit_joint(i, positions[i], *fields)
+    return tuple(
+        motor._prepare_angle(angle)
+        if fields is None
+        else motor._prepare_mit(angle, *fields)
+        for motor, angle, fields in zip(arm._motors, positions, mit)
+    )
 
 
 def _guard_not_moving(method):
@@ -147,6 +177,8 @@ def _guard_parameters(method):
 
 
 class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
+    _model_key = "a7_lite"
+
     def __init__(
         self,
         side: Literal["left", "right"],
@@ -162,16 +194,21 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 f"world_frame must be 'urdf' or 'maestro', got {world_frame!r}"
             )
         with arm_dispatcher(
-            self, "a7_lite", side, interface_name, interface_type, CANMessageDispatcher
+            self,
+            self._model_key,
+            side,
+            interface_name,
+            interface_type,
+            defer_receive=True,
         ) as self._can_dispatcher:
             self._motors = [
                 A7liteMotor(id, self._can_dispatcher)
-                for id in (range(61, 68) if side == "left" else range(51, 58))
+                for id, _ in protocol.native.joints(self._model_key, side)
             ]
             from linkerbot_arm.arm.kinetix import ArmKinetix
 
             self._kx: ArmKinetix = ArmKinetix.from_builtin(
-                "a7_lite", side, tcp_offset=tcp_offset, world_frame=world_frame
+                self._model_key, side, tcp_offset=tcp_offset, world_frame=world_frame
             )
             # Per-joint run_mode; None means "not set yet" (enable defaults to all PP).
             self._control_modes: list[ControlMode | None] | None = None
@@ -179,9 +216,22 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             self._motion_timer = MotionTimer()
             self._closed: bool = False
             self._polling = False
-            self._check_motors()
-            for motor in self._motors:
-                motor.read_initial_state()
+            self._initialize_native()
+
+    def _initialize_native(self):
+        dispatcher = self._can_dispatcher
+        missing, parameters, elapsed, feedback = dispatcher._read_lite_startup()
+        raise_missing_motors(self._motors, missing, elapsed)
+        now = time.time()
+        for motor, state in zip(self._motors, parameters):
+            motor._apply_initial_state(state, now)
+        for i, identifier, received, sample in feedback:
+            self._motors[i]._apply_feedback(identifier, received, sample)
+        dispatcher._start_receiver()
+
+    @property
+    def _native_feedback(self):
+        return getattr(self._motors[0], "_lite_state", None)
 
     def start_polling(self, plan: PollingPlan) -> None:
         """Set the complete-state target rate, disabling unsolicited reports.
@@ -191,123 +241,28 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         without it, poll at the configured rate. No Flash writes. Queued
         batches do not accumulate and missed ticks are not sent in a burst.
         """
-        _validate_polling_plan(plan, model="A7 Lite")
         # Type2 always contains both joint state and temperature.
-        frequency_hz = max(plan.joint_state_hz, plan.temperature_hz)
+        interval_s = _feedback_plan("A7 Lite", plan, self._model_key)[0]
         with self._motion_timer._lock:
             self._require_connection()
             self.stop_polling()
-            if not frequency_hz:
+            if interval_s is None:
                 return
             dispatcher = self._can_dispatcher
-            interval_s = 1.0 / frequency_hz
             queries = tuple(
-                can.Message(
-                    arbitration_id=(24 << 24) | (0xFD << 8) | motor._id,
-                    is_extended_id=True,
-                    data=_REPORT_OFF,
-                )
-                for motor in self._motors
+                can.Message(arbitration_id=identifier, is_extended_id=True, data=data)
+                for identifier, data in self._native_feedback.report_off_queries()
             )
+            try:
+                dispatcher._configure_lite_report_off()
+            except life.native.StateError as error:
+                raise _PollingUnsupported(str(error)) from error
 
-            next_health_check = 0.0
-            missing = set()
             slots = None
-
-            def query(_notify, indices=range(len(queries)), deadline=None):
-                nonlocal next_health_check, missing
-                now = time.monotonic()
-                if now >= next_health_check:
-                    stale = {
-                        motor._id
-                        for motor in self._motors
-                        if now - (motor._type2_sample[1] or 0.0) > 0.5
-                    }
-                    for mid in sorted(stale - missing):
-                        logger.error("Lite motor %d lost Type2 feedback", mid)
-                    missing = stale
-                    next_health_check = now + 0.1
-
-                frames = []
-                queried = []
-                for i in indices:
-                    motor, message = self._motors[i], queries[i]
-                    seq, received = motor._type2_sample
-                    new_samples = seq - last_seen[i]
-                    last_seen[i] = seq
-                    owed = pending_replies[i]
-                    pending_replies[i] = max(0, owed - new_samples)
-                    # Query and control replies carry identical Type2 IDs. Reserve
-                    # the replies which pending queries could account for before
-                    # using one extra sample to credit a real control send.
-                    if (
-                        new_samples > owed
-                        and received is not None
-                        and 0 <= now - received < interval_s
-                        and (slots is None or not slots.scheduled(motor))
-                        and (target := getattr(motor, "_target_receipt", None))
-                        is not None
-                        and target is not credited_targets[i]
-                        and target.outcome is SendOutcome.DISPATCHED
-                        and (claimed := target.claimed_at_s) is not None
-                        and claimed <= received
-                    ):
-                        credited_targets[i] = target
-                        continue
-                    frames.append(message)
-                    queried.append(i)
-                if not frames:
-                    return None
-                receipt = dispatcher._submit_target_frames(
-                    frames, deadline_at_s=deadline
-                )
-                for i in queried:
-                    # Allow one late query reply without building up permanent
-                    # debt if an axis stops replying or the transport drops frames.
-                    pending_replies[i] = min(2, pending_replies[i] + 1)
-                return receipt
-
-            # Configure report-OFF first, then verify a second request
-            # after the old report pipeline has had time to drain.
-            # Type2 has no transaction ID, so don't accept the first
-            # transition frame as evidence for repeated requests.
-            for message in queries:
-                send_checked(dispatcher, message)
-            time.sleep(0.015)
-            before = [motor._type2_sample[0] for motor in self._motors]
-            time.sleep(0.025)
-            for motor, previous in zip(self._motors, before):
-                if motor._type2_sample[0] != previous:
-                    raise _PollingUnsupported(
-                        f"Motor {motor._id} continued unsolicited reporting"
-                    )
-            for motor, message in zip(self._motors, queries):
-                previous = motor._type2_sample[0]
-                send_checked(dispatcher, message)
-                deadline = time.monotonic() + 0.1
-                while motor._type2_sample[0] == previous:
-                    if time.monotonic() >= deadline:
-                        raise _PollingUnsupported(
-                            f"Motor {motor._id} did not acknowledge repeated report-OFF"
-                        )
-                    time.sleep(0.001)
-            last_seen = [motor._type2_sample[0] for motor in self._motors]
-            pending_replies = [0] * len(queries)
-            credited_targets = [None] * len(queries)
             if plan.joint_state_hz:
                 slots = start_feedback_slots(dispatcher, interval_s, self._motors)
             try:
-                if slots is None:
-                    tasks = [PeriodicTask(interval_s, query)]
-                else:
-                    tasks = [
-                        slots.query_task(
-                            motor,
-                            lambda notify, deadline, i=i: query(notify, (i,), deadline),
-                        )
-                        for i, motor in enumerate(self._motors)
-                    ]
-                scheduler_for(dispatcher).replace(self, tasks)
+                dispatcher._arm_cycle.poll_lite(self, queries, interval_s, slots)
             except BaseException:
                 if slots is not None:
                     slots.close()
@@ -320,7 +275,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             if not getattr(self, "_polling", False):
                 return
             stop_feedback_slots(self._can_dispatcher)
-            scheduler_for(self._can_dispatcher).remove(self)
+            self._can_dispatcher._arm_cycle.remove(self)
             self._polling = False
 
     @property
@@ -358,9 +313,6 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             f"{', '.join(missing)} did not report data within {timeout_s}s. "
             f"Check that reporting is enabled and CAN bus is healthy."
         )
-
-    def _check_motors(self) -> None:
-        check_motors(self._motors)
 
     def _on_bus_error(self, error: Exception) -> None:
         self._bus_error = error
@@ -416,6 +368,12 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         except StateError:
             self._control_modes[i] = None
             raise
+        self._cache_run_mode(i, raw)
+        return raw
+
+    def _cache_run_mode(self, i, raw):
+        if self._control_modes is None:
+            self._control_modes = [None] * len(self._motors)
         self._control_modes[i] = next(
             (
                 mode
@@ -424,7 +382,6 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             ),
             None,
         )
-        return raw
 
     def _write_axis_mode(self, i, mode, *, allow_timeout=False):
         self._control_modes[i] = None
@@ -436,17 +393,11 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         return raw is not None
 
     def _configure_modes(self, modes):
-        changes = []
-        for i, mode in enumerate(modes):
-            self._read_axis_run_mode(i)
-            if self._control_modes[i] != mode:
-                changes.append((i, mode))
-        if changes:
-            states = self._read_drive_states()
-            if self.is_moving() or any(enabled for enabled, _ in states):
-                raise StateError("Disable A7 Lite before changing control modes")
-            for i, mode in changes:
-                self._write_axis_mode(i, mode)
+        self._can_dispatcher._configure_lite_modes(
+            [mode.name for mode in modes],
+            self.is_moving(),
+            self._cache_run_mode,
+        )
         self._requested_control_modes = list(modes)
 
     def enable(self) -> None:
@@ -475,20 +426,17 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                     states.append(
                         (None, sample.fault_code if sample is not None else 0)
                     )
-            for motor, (_, fault) in zip(self._motors, states):
-                if fault:
-                    raise StateError(
-                        f"Motor {motor._id} fault 0x{fault:02X}; disable and reset_error before enabling"
-                    )
-            if all(enabled is True for enabled, _ in states):
-                for i, motor in enumerate(self._motors):
-                    raw = self._read_axis_run_mode(i, allow_timeout=True)
-                    if raw is not None and self._control_modes[i] is None:
-                        raise StateError(
-                            f"Motor {motor._id} reports unsupported run_mode {raw}"
-                        )
+            enabled = [state for state, _ in states]
+            known = life.inspect_active(
+                self,
+                enabled,
+                A7liteMotor._CONTROL_MODE_MAP,
+                lite=True,
+                faults=[fault or 0 for _, fault in states],
+            )
+            if known is not None:
                 self._require_connection()
-                if all(mode is not None for mode in self._control_modes):
+                if len(known) == len(self._motors):
                     self._requested_control_modes = list(self._control_modes)
                 return False
             if self.is_moving():
@@ -497,52 +445,29 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             modes = getattr(self, "_requested_control_modes", None) or [
                 self._joint_mode(i) or ControlMode.PP for i in range(len(self._motors))
             ]
-            ready = set()
-            changes = []
-            for i, (motor, mode, (enabled, _)) in enumerate(
-                zip(self._motors, modes, states)
-            ):
-                raw = self._read_axis_run_mode(i, allow_timeout=True)
-                if raw is None:
-                    continue
-                if raw != A7liteMotor._CONTROL_MODE_MAP[mode]:
-                    if enabled is not False:
-                        raise StateError(
-                            f"Motor {motor._id}: disable before changing control modes"
-                        )
-                    changes.append((i, mode))
-                else:
-                    ready.add(i)
-            for i, mode in changes:
-                if self._write_axis_mode(i, mode, allow_timeout=True):
-                    ready.add(i)
+            ready = life.prepare_enable(
+                self, enabled, modes, A7liteMotor._CONTROL_MODE_MAP, lite=True
+            )
             self._requested_control_modes = list(modes)
             if self._motion_timer._halted or self._has_cancelled_motion_target():
                 # When reenabling after disable, seed the drives from measured
                 # position so an unfinished pre-stop command cannot take over.
-                ready = set(self._seed_enable_positions(sorted(ready)))
+                ready = self._seed_enable_positions(ready)
             attempted = []
             try:
-                for i, (motor, (enabled, _)) in enumerate(zip(self._motors, states)):
-                    if i not in ready or enabled is True:
-                        continue
-                    attempted.append(motor)
-                    motor.enable()
-                    _confirm_enable(motor)
+                life.enable_axes(self._motors, ready, enabled, attempted=attempted)
                 self._require_connection()
             except _EnableInterrupted:
                 raise
             except BaseException as error:
-                failures = []
-                for motor in attempted:
-                    try:
-                        motor.disable()
-                        motor._confirm_drive_state(False)
-                    except BaseException as failure:
-                        failures.append(f"motor {motor._id}: {failure}")
-                        logger.error(
-                            "A7 Lite enable rollback failed for %s", failures[-1]
-                        )
+                failures = [
+                    f"motor {motor._id}: {failure}"
+                    for motor, failure in life.disable_motors(
+                        self._motors, attempted, confirm=True
+                    )
+                ]
+                for detail in failures:
+                    logger.error("A7 Lite enable rollback failed for %s", detail)
                 if failures:
                     self._enable_rollback_pending = True
                     self._pause_motion_targets()
@@ -555,16 +480,12 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             return True
 
     def disable(self) -> None:
-        with self._motion_timer._lock:
-            was_halted = getattr(self._motion_timer, "_halted", False)
-            self._pause_motion_targets()
-            disable_motors(self._motors)
-            if getattr(self, "_enable_rollback_pending", False):
-                for motor in self._motors:
-                    motor._confirm_drive_state(False)
-                self._enable_rollback_pending = False
-            if not was_halted:
-                self._release_motion_targets()
+        with self._software_stop(disable=True):
+            pending = getattr(self, "_enable_rollback_pending", False)
+            errors = life.disable_motors(self._motors, confirm=pending)
+            if errors:
+                raise errors[0][1]
+            self._enable_rollback_pending = False
 
     # def get_error(self) -> A7liteError: ...
 
@@ -621,8 +542,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
 
     def _prepare_mit_hold(self, motor: A7liteMotor, position):
         """Prepare a Type1 MIT hold at the measured position."""
-        kp = max(motor.mit_kp or 0.0, MIT_HOLD_KP)
-        kd = max(motor.mit_kd or 0.0, MIT_HOLD_KD)
+        kp, kd = protocol.native.mit_hold(motor.mit_kp or 0.0, motor.mit_kd or 0.0)
         return motor._prepare_mit(position, 0.0, kp, kd, 0.0)
 
     def _require_target_admission(self):
@@ -653,19 +573,14 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         """Stream a seven-joint PP/CSP target; replace any unstarted target."""
         with self._motion_timer._lock:
             self._require_direct_target()
-            validate_target(self, angles)
-            submit_position_targets(
-                motor._prepare_angle(angle)
-                for motor, angle in zip(self._motors, angles)
-            )
+            submit_position_targets(_position_targets(self, angles))
 
     @_guard_target_admission
     def _set_angles(self, angles: list[float], *, check_limits: bool = True) -> None:
         if self._motion_timer._is_worker_thread() or _point_target_arm.get() is self:
             self._require_joints_ready()
-        validate_target(self, angles, check_limits=check_limits)
         submit_targets(
-            (motor._prepare_angle(angle) for motor, angle in zip(self._motors, angles)),
+            _position_targets(self, angles, check_limits=check_limits),
             use_feedback_slot=_point_target_arm.get() is not self,
         )
 
@@ -678,26 +593,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         kd: float,
         t: float,
     ) -> None:
-        if not (MIT_P_MIN <= p <= MIT_P_MAX):
-            raise ValidationError(
-                f"Joint {i} MIT position {p} out of range [{MIT_P_MIN}, {MIT_P_MAX}]"
-            )
-        if not (MIT_V_MIN <= v <= MIT_V_MAX):
-            raise ValidationError(
-                f"Joint {i} MIT velocity {v} out of range [{MIT_V_MIN}, {MIT_V_MAX}]"
-            )
-        if not (MIT_KP_MIN <= kp <= MIT_KP_MAX):
-            raise ValidationError(
-                f"Joint {i} MIT kp {kp} out of range [{MIT_KP_MIN}, {MIT_KP_MAX}]"
-            )
-        if not (MIT_KD_MIN <= kd <= MIT_KD_MAX):
-            raise ValidationError(
-                f"Joint {i} MIT kd {kd} out of range [{MIT_KD_MIN}, {MIT_KD_MAX}]"
-            )
-        if not (MIT_T_MIN <= t <= MIT_T_MAX):
-            raise ValidationError(
-                f"Joint {i} MIT torque {t} out of range [{MIT_T_MIN}, {MIT_T_MAX}]"
-            )
+        checked(protocol.native.mit_validate, i, (p, v, kp, kd, t))
 
     @_guard_target_admission
     def set_mits(
@@ -738,42 +634,8 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 "or use stream_joint_targets() for mixed modes"
             )
         self._require_joints_ready(position=False)
-        n = len(self._motors)
-        if velocities is None:
-            velocities = [0.0] * n
-        if torques is None:
-            torques = [0.0] * n
-        for name, values in (
-            ("positions", positions),
-            ("velocities", velocities),
-            ("kps", kps),
-            ("kds", kds),
-            ("torques", torques),
-        ):
-            if len(values) != n:
-                raise ValueError(f"{name} count must be {n}, got {len(values)}")
-
-        if check_limits:
-            limits = self._kx.get_joint_limits()
-            if len(limits) != n:
-                raise StateError("Joint limit count must match the joint count")
-            for i, (angle, (lo, hi)) in enumerate(zip(positions, limits)):
-                if not (lo <= angle <= hi):
-                    raise ValidationError(
-                        f"Joint {i} angle {angle:.4f} rad out of range "
-                        f"[{lo:.4f}, {hi:.4f}]"
-                    )
-
-        for i, (p, v, kp, kd, t) in enumerate(
-            zip(positions, velocities, kps, kds, torques)
-        ):
-            self._validate_mit_joint(i, p, v, kp, kd, t)
-
         submit_targets(
-            motor._prepare_mit(p, v, kp, kd, t)
-            for motor, p, v, kp, kd, t in zip(
-                self._motors, positions, velocities, kps, kds, torques
-            )
+            _mixed_targets(self, positions, velocities, kps, kds, torques, check_limits)
         )
 
     @_guard_target_admission
@@ -796,59 +658,22 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         and :meth:`enable`. Host should call this periodically (≥100 Hz) when
         any joint is in MIT or CSP.
         """
-        n = len(self._motors)
-        modes = self._control_modes
-        if modes is None:
+        if self._control_modes is None:
             raise StateError(
                 "stream_joint_targets() requires set_control_modes() / "
                 "set_control_mode() before enable()"
             )
         self._require_joints_ready(position=False)
-        if kps is None:
-            kps = [0.0] * n
-        if kds is None:
-            kds = [0.0] * n
-        if velocities is None:
-            velocities = [0.0] * n
-        if torques is None:
-            torques = [0.0] * n
-        for name, values in (
-            ("positions", positions),
-            ("velocities", velocities),
-            ("kps", kps),
-            ("kds", kds),
-            ("torques", torques),
-        ):
-            if len(values) != n:
-                raise ValueError(f"{name} count must be {n}, got {len(values)}")
-
-        if check_limits:
-            limits = self._kx.get_joint_limits()
-            if len(limits) != n:
-                raise StateError("Joint limit count must match the joint count")
-            for i, (angle, (lo, hi)) in enumerate(zip(positions, limits)):
-                if not (lo <= angle <= hi):
-                    raise ValidationError(
-                        f"Joint {i} angle {angle:.4f} rad out of range "
-                        f"[{lo:.4f}, {hi:.4f}]"
-                    )
-
-        for i, (mode, p, v, kp, kd, t) in enumerate(
-            zip(modes, positions, velocities, kps, kds, torques)
-        ):
-            if mode == ControlMode.MIT:
-                self._validate_mit_joint(i, p, v, kp, kd, t)
-            else:
-                _validate_register_angle(i, p)
-
+        n = len(self._motors)
         submit_targets(
-            (
-                motor._prepare_mit(p, v, kp, kd, t)
-                if mode == ControlMode.MIT
-                else motor._prepare_angle(p)
-                for motor, mode, p, v, kp, kd, t in zip(
-                    self._motors, modes, positions, velocities, kps, kds, torques
-                )
+            _mixed_targets(
+                self,
+                positions,
+                velocities,
+                [0.0] * n if kps is None else kps,
+                [0.0] * n if kds is None else kds,
+                torques,
+                check_limits,
             ),
             use_feedback_slot=True,
         )
@@ -910,6 +735,10 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 raise ValidationError(
                     f"Joint {i} velocity {v} out of range [{MIN_VELOCITY}, {MAX_VELOCITY}]"
                 )
+        if write_owned_profile(
+            self, velocities, velocity=True, motor_types=(A7liteMotor,)
+        ):
+            return
         for motor, velocity in zip(self._motors, velocities):
             motor.set_velocity(velocity)
 
@@ -922,6 +751,10 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 raise ValidationError(
                     f"Joint {i} acceleration {a} out of range [{MIN_ACCELERATION}, {MAX_ACCELERATION}]"
                 )
+        if write_owned_profile(
+            self, accelerations, velocity=False, motor_types=(A7liteMotor,)
+        ):
+            return
         for motor, acceleration in zip(self._motors, accelerations):
             motor.set_acceleration(acceleration)
 
@@ -989,9 +822,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         angles = [joint.angle for joint in feedback.joints]
         validate_target(self, angles)
         if expected is not None:
-            if any(
-                abs(a - b) > _CSP_START_TOLERANCE_RAD for a, b in zip(angles, expected)
-            ):
+            if not planning.csp_start_matches(angles, expected):
                 raise StateError("CSP path start does not match measured joints")
             self._require_joints_ready()
         return angles
@@ -1008,9 +839,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             (speeds, CSP_LIMIT_SPD_MAX, "set_limit_spds()"),
             (ramps, MAX_ACCELERATION, "set_accelerations()"),
         ):
-            if len(values) != len(self._motors) or any(
-                not math.isfinite(value) or not 0 < value <= maximum for value in values
-            ):
+            if not planning.valid_profile(values, [maximum] * len(self._motors)):
                 raise StateError(f"CSP planning requires positive limits from {name}")
         return speeds, ramps, ramps
 
@@ -1171,22 +1000,9 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 read from motors if None.
             current_angles: Starting joint angles (rad); read from motors if None.
         """
-        if not (0 < max_velocity <= MOVE_L_MAX_MAX_VELOCITY):
-            raise ValidationError(
-                f"max_velocity {max_velocity} out of range (0, {MOVE_L_MAX_MAX_VELOCITY}]"
-            )
-        if not (0 < max_angular_velocity <= MOVE_L_MAX_MAX_ANGULAR_VELOCITY):
-            raise ValidationError(
-                f"max_angular_velocity {max_angular_velocity} out of range (0, {MOVE_L_MAX_MAX_ANGULAR_VELOCITY}]"
-            )
-        if not (0 < acceleration <= MOVE_L_MAX_ACCELERATION):
-            raise ValidationError(
-                f"acceleration {acceleration} out of range (0, {MOVE_L_MAX_ACCELERATION}]"
-            )
-        if not (0 < angular_acceleration <= MOVE_L_MAX_ANGULAR_ACCELERATION):
-            raise ValidationError(
-                f"angular_acceleration {angular_acceleration} out of range (0, {MOVE_L_MAX_ANGULAR_ACCELERATION}]"
-            )
+        check_line_rates(
+            max_velocity, max_angular_velocity, acceleration, angular_acceleration
+        )
 
         csp = self._all_modes_are(ControlMode.CSP)
         with self._motion_timer._stream_scope(
@@ -1204,10 +1020,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 measured = self._csp_start_angles()
                 if current_angles is not None:
                     validate_target(self, current_angles)
-                    if any(
-                        abs(a - b) > _CSP_START_TOLERANCE_RAD
-                        for a, b in zip(measured, current_angles)
-                    ):
+                    if not planning.csp_start_matches(measured, current_angles):
                         raise StateError(
                             "CSP MoveL start does not match measured joints"
                         )
@@ -1237,24 +1050,9 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                         ),
                     )
                 return
-            if current_angles is not None and current_pose is not None:
-                fk_pose = self._kx.forward_kinematics(current_angles)
-                if not self._poses_close(fk_pose, current_pose):
-                    warnings.warn(
-                        "current_pose does not match FK(current_angles). "
-                        "Using FK result instead.",
-                        stacklevel=2,
-                    )
-                    current_pose = fk_pose
-            elif current_angles is not None:
-                current_pose = self._kx.forward_kinematics(current_angles)
-            elif current_pose is not None:
-                raise ValueError(
-                    "current_angles must be provided when current_pose is specified."
-                )
-            else:
-                current_angles = self.get_angles()
-                current_pose = self._kx.forward_kinematics(current_angles)
+            current_angles, current_pose = line_start(
+                self, current_angles, current_pose
+            )
 
             waypoints = plan_linear(
                 self,
@@ -1278,18 +1076,7 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     def _poses_close(
         a: Pose, b: Pose, pos_tol: float = 1e-3, rot_tol: float = 1e-2
     ) -> bool:
-        """Check whether two poses are approximately equal.
-
-        Args:
-            a, b: Poses to compare.
-            pos_tol: Position tolerance in meters (default 1 mm).
-            rot_tol: Orientation tolerance in radians (default ~0.57°).
-        """
-        pos_diff = np.linalg.norm(np.array([a.x, a.y, a.z]) - np.array([b.x, b.y, b.z]))
-        rot_a = R.from_euler("zyx", [a.rz, a.ry, a.rx])
-        rot_b = R.from_euler("zyx", [b.rz, b.ry, b.rx])
-        rot_diff = (rot_a.inv() * rot_b).magnitude()
-        return bool(pos_diff < pos_tol and rot_diff < rot_tol)
+        return poses_close(a, b, pos_tol, rot_tol)
 
     @staticmethod
     def _trapezoidal_duration(

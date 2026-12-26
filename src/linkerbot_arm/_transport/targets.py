@@ -3,17 +3,17 @@
 import inspect
 import math
 import queue
-import struct
 import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import TimeoutError as ReceiptTimeoutError
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
-from linkerbot_transport import SendOutcome, TransmitArbiter, TransmitHealth
+from linkerbot_transport import SendOutcome, TransmitArbiter, TransmitHealth, _native
 from linkerbot_transport.errors import QueueFullError, TransportError
 from linkerbot_transport.errors import TimeoutError as TransportTimeoutError
+from linkerbot_transport.errors import ValidationError as TransportValidationError
 
 from linkerbot_arm._transport.feedback_slots import FeedbackSlots
 from linkerbot_arm.enable_state import (
@@ -101,6 +101,9 @@ class MotionQueueHealth:
 
 
 class TargetQueueMixin:
+    _native = False
+    _arm_cycle = None
+
     def _init_target_queue(self):
         if (
             not hasattr(TransmitArbiter, "submit_fifo_batch")
@@ -133,7 +136,11 @@ class TargetQueueMixin:
             self._motion_paused = True
             self._hold_ready = False
             self._held_motor_ids.clear()
-            if self._feedback_slots is not None:
+            if self._arm_cycle is not None:
+                self._arm_cycle.pause(
+                    True, (), _MotionTargetCancelled("Motion stopped")
+                )
+            elif self._feedback_slots is not None:
                 self._feedback_slots.cancel_pending(
                     _MotionTargetCancelled("Motion stopped")
                 )
@@ -192,6 +199,8 @@ class TargetQueueMixin:
                     )
                 self._hold_ready = not failures
             finally:
+                if self._arm_cycle is not None and self._motion_paused:
+                    self._arm_cycle.pause(True, self._held_motor_ids)
                 self._hold_owner = None
                 self._hold_deadline = None
                 self._hold_receipts = []
@@ -211,13 +220,19 @@ class TargetQueueMixin:
                     "with fresh position feedback before resuming"
                 )
             self._motion_paused = False
+            if self._arm_cycle is not None:
+                self._arm_cycle.pause(False, ())
 
     def _fail_checked_sends(self, error):
         # An in-flight receipt may finish only after a fault callback returns.
         # Wake its caller before callbacks try to acquire the caller's locks.
+        if self._arm_cycle is not None:
+            self._arm_cycle.stop(error)
         slots = getattr(self, "_feedback_slots", None)
         if slots is not None:
-            slots.cancel_pending(error)
+            # A fault or close is terminal. Reject new slot plans while a
+            # bus-error callback is running or the scheduler is closing.
+            slots.cancel_pending(error, deactivate=True)
         with self._checked_condition:
             if self._checked_error is None:
                 self._checked_error = error
@@ -278,11 +293,18 @@ class TargetQueueMixin:
                     # A claimed CAN write cannot be retracted. A subsequent
                     # hold follows it in FIFO order and uses measured position.
                     pass
-                error.may_have_sent = frame.claimed.is_set()
+                # The native writer claims a batch outside Python. An
+                # unresolved receipt may already be in the physical driver.
+                error.may_have_sent = (
+                    not receipt.done() or receipt.claimed_at_s is not None
+                    if self._native
+                    else frame.claimed.is_set()
+                )
                 raise
             result = receipt.result(timeout=0)
             if result.outcome is not SendOutcome.DISPATCHED:
                 raise CANError(f"Lifecycle frame was not dispatched: {result.outcome}")
+            return result
         except _EnableInterrupted:
             raise
         except QueueFullError as error:
@@ -312,15 +334,17 @@ class TargetQueueMixin:
                 "max_target_age_s must be finite and positive or None"
             )
         with self._target_lock:
+            if self._arm_cycle is not None:
+                self._arm_cycle.set_age_limit(max_target_age_s)
             self._max_target_age_s = max_target_age_s
 
     def send_targets(self, targets, *, enforce_age=True):
         targets = tuple(targets)
-        with self._target_lock:
+        with self._target_lock, self._direct_scope(targets) as options:
             holding = self._hold_owner == threading.get_ident()
             if self._motion_paused and not holding:
                 raise StateError("Motion stopped; call resume() before new targets")
-            if self._feedback_slots is not None:
+            if self._arm_cycle is None and self._feedback_slots is not None:
                 # A direct move/hold must not be followed by an older target
                 # waiting to enter the FIFO at the next feedback round.
                 self._feedback_slots.cancel_pending(cancel_queued=True)
@@ -340,7 +364,7 @@ class TargetQueueMixin:
             if stopped is not None:
                 _check_enable()
                 frames = (_EnableFrame(frame, stopped) for frame in frames)
-            receipt = self._queue_position_frames(frames, deadline, budget)
+            receipt = self._queue_position_frames(frames, deadline, budget, **options)
             self._track_motion_receipt(receipt)
             if holding:
                 self._hold_receipts.append(
@@ -371,21 +395,42 @@ class TargetQueueMixin:
         # Caller holds the target lock. The transport still owns its receipt;
         # dispatch of the invalidated job cannot write any motor frames.
         if self._latest_position is not None:
-            self._latest_position[1].cancel_unstarted()
+            receipt, batch = self._latest_position
+            if batch is not None:
+                batch.cancel_unstarted()
+            elif not receipt.done():
+                self._tx.cancel_endpoint(
+                    "arm",
+                    _MotionTargetCancelled("Position target replaced by a new command"),
+                    receipts=(receipt,),
+                    wait=False,
+                )
+
+    def _submit_latest_position(self, work, deadline, **options):
+        return self._tx.submit_latest(
+            work,
+            endpoint_id="arm",
+            command_family="joint-position",
+            deadline_at_s=deadline,
+            **options,
+        )
+
+    def _direct_scope(self, targets):
+        if self._arm_cycle is None:
+            return nullcontext({})
+        return self._arm_cycle.direct(targets)
 
     def send_latest_targets(self, targets):
-        with self._target_lock:
+        with self._target_lock, self._direct_scope(targets) as options:
             if self._motion_paused:
                 raise StateError("Motion stopped; call resume() before new targets")
             budget = self._max_target_age_s
             deadline = None if budget is None else time.monotonic() + budget
-            batch = _LatestPositionBatch(tuple(target.message for target in targets))
+            frames = tuple(target.message for target in targets)
+            batch = None if self._native else _LatestPositionBatch(frames)
             try:
-                receipt = self._tx.submit_latest(
-                    batch,
-                    endpoint_id="arm",
-                    command_family="joint-position",
-                    deadline_at_s=deadline,
+                receipt = self._submit_latest_position(
+                    frames if self._native else batch, deadline, **options
                 )
             except QueueFullError as error:
                 raise queue.Full() from error
@@ -399,11 +444,12 @@ class TargetQueueMixin:
                 target.motor._target_receipt = receipt
             self._latest_position = receipt, batch
             self._last_target_receipt = receipt
+            return receipt
 
-    def _queue_position_frames(self, frames, deadline, budget):
+    def _queue_position_frames(self, frames, deadline, budget, **options):
         try:
             return self._submit_target_frames(
-                frames, deadline_at_s=deadline, max_pending_age_s=budget
+                frames, deadline_at_s=deadline, max_pending_age_s=budget, **options
             )
         except QueueFullError as error:
             raise queue.Full() from error
@@ -482,9 +528,9 @@ def send_checked(dispatcher, message):
     """
     _check_enable()
     if isinstance(dispatcher, TargetQueueMixin):
-        dispatcher._send_checked(message)
-    else:
-        dispatcher.send(message)
+        return dispatcher._send_checked(message)
+    dispatcher.send(message)
+    return None
 
 
 def submit_targets(targets, *, enforce_age=True, use_feedback_slot=False, latest=False):
@@ -508,16 +554,17 @@ def submit_targets(targets, *, enforce_age=True, use_feedback_slot=False, latest
         ):
             try:
                 with dispatcher._target_lock:
-                    slots.submit(targets)
+                    receipt = slots.submit(targets)
                     dispatcher._cancel_unstarted_latest_position()
+                    return receipt
             except _MotionTargetCancelled as error:
                 raise StateError(
                     "Motion stopped; call resume() before new targets"
                 ) from error
         elif latest:
-            dispatcher.send_latest_targets(targets)
+            return dispatcher.send_latest_targets(targets)
         else:
-            dispatcher.send_targets(targets, enforce_age=enforce_age)
+            return dispatcher.send_targets(targets, enforce_age=enforce_age)
     else:
         # Compatibility with user-supplied test/custom dispatchers. Built-in
         # legacy and managed dispatchers both take the atomic path above.
@@ -547,6 +594,10 @@ def stop_feedback_slots(dispatcher):
         slots.close()
 
 
+def active_arm_cycle(dispatcher):
+    return dispatcher._arm_cycle if isinstance(dispatcher, TargetQueueMixin) else None
+
+
 def active_feedback_slots(dispatcher):
     slots = getattr(dispatcher, "_feedback_slots", None)
     return slots if isinstance(slots, FeedbackSlots) else None
@@ -558,7 +609,11 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
         timer = self._motion_timer
         stopped = threading.Event()
         with timer._enable_lock:
-            if timer._enable_cancel is not None or timer._stops_in_progress:
+            if (
+                timer._enable_cancel is not None
+                or timer._stops_in_progress
+                or timer._disables_in_progress
+            ):
                 raise StateError("An enable or software stop is already in progress")
             timer._enable_cancel = stopped
         token = _active_enable.set(stopped)
@@ -575,28 +630,46 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
                 timer._enable_cancel = None
 
     @contextmanager
-    def _software_stop(self):
+    def _software_stop(self, *, disable=False):
         timer = self._motion_timer
         with timer._enable_lock:
-            timer._halted = True
-            timer._cancel_event.set()
-            timer._stops_in_progress += 1
+            if disable:
+                # Concurrent disables serialize on _lock. Only an emergency
+                # stop owns a persistent latch after a successful disable.
+                timer._disables_in_progress += 1
+            else:
+                timer._halted = True
+                timer._event.request_cancel()
+                timer._stops_in_progress += 1
             if timer._enable_cancel is not None:
                 timer._enable_cancel.set()
         token = _active_enable.set(None)
         try:
-            # A caller may be preparing a target under the motion lock.
-            # Close and drain the position queue before waiting for that lock.
             try:
-                self._cancel_queued_motion_targets()
+                dispatcher = getattr(self, "_can_dispatcher", None)
+                if isinstance(dispatcher, TargetQueueMixin) and dispatcher._native:
+                    dispatcher._cancel_native_enable()
+                # A caller may be preparing a target under the motion lock.
+                # Drain the queue before waiting for that lock.
+                if not disable:
+                    self._cancel_queued_motion_targets()
             finally:
-                timer.cancel()
+                if not disable:
+                    timer.cancel()
             with timer._lock:
+                if disable:
+                    was_halted = timer._halted
+                    self._pause_motion_targets()
                 yield
+                if disable and not was_halted:
+                    self._release_motion_targets()
         finally:
             _active_enable.reset(token)
             with timer._enable_lock:
-                timer._stops_in_progress -= 1
+                if disable:
+                    timer._disables_in_progress -= 1
+                else:
+                    timer._stops_in_progress -= 1
 
     @staticmethod
     def _needs_stop_hold(motor):
@@ -628,29 +701,16 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
     def _joint_motion_block(self, i, *, position=True):
         motor = self._motors[i]
         sample = getattr(motor, "_enable_feedback", None)
-        if getattr(motor, "_fault_code", 0) or (
-            sample is not None and sample.fault_code
-        ):
-            return "faulted"
         enabled = getattr(motor, "_enabled", False)
-        if (
-            enabled is None
-            or getattr(motor, "_enable_pending", False)
-            or (sample is not None and sample.enabled is None)
-        ):
-            return "enable_unconfirmed"
-        if not enabled or (sample is not None and sample.enabled is False):
-            return "disabled"
         mode = self._joint_mode(i)
-        if mode is None:
-            return "mode_unknown"
-        if position:
-            # Arm models import their transport before loading the arm package.
-            from linkerbot_arm.arm.common import ControlMode
-
-            if mode not in (ControlMode.PP, ControlMode.CSP):
-                return "position_mode_required"
-        return None
+        return _native.arm_lifecycle.motion_block(
+            bool(getattr(motor, "_fault_code", 0) or (sample and sample.fault_code)),
+            enabled,
+            getattr(motor, "_enable_pending", False),
+            sample.enabled if sample is not None else enabled,
+            getattr(mode, "name", None),
+            position,
+        )
 
     def _require_joints_ready(self, indices=None, *, position=True):
         if (
@@ -745,7 +805,9 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
         dispatcher = getattr(self, "_can_dispatcher", None)
         timer = self._motion_timer
         with timer._enable_lock:
-            if timer._stops_in_progress:
+            if timer._stops_in_progress or (
+                require_hold and timer._disables_in_progress
+            ):
                 if require_hold:
                     raise StateError("Software stop is still in progress")
                 return
@@ -816,10 +878,15 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
                 if type(joint) is not int or not 1 <= joint <= len(self._motors):
                     raise ValidationError(f"Invalid joint number {joint!r}")
                 try:
-                    if isinstance(angle, bool) or not math.isfinite(angle):
+                    if isinstance(angle, bool):
                         raise ValueError("non-finite angle")
-                    struct.pack("<f", angle)
-                except (TypeError, ValueError, OverflowError, struct.error) as error:
+                    _native.arm_validate_target((angle,), None)
+                except (
+                    TypeError,
+                    ValueError,
+                    OverflowError,
+                    TransportValidationError,
+                ) as error:
                     raise ValidationError(
                         f"J{joint} angle must be a finite float32 value"
                     ) from error
@@ -831,10 +898,12 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
                 raise StateError("Joint limit count must match the joint count")
             for i, angle in zip(indices, values):
                 lo, hi = limits[i]
-                if not lo <= angle <= hi:
+                try:
+                    _native.arm_validate_target((angle,), ((lo, hi),))
+                except TransportValidationError as error:
                     raise ValidationError(
                         f"J{i + 1} angle {angle} rad outside [{lo}, {hi}]"
-                    )
+                    ) from error
             submit_targets(
                 self._motors[i]._prepare_angle(a) for i, a in zip(indices, values)
             )

@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from linkerbot_arm.arm.h75.iq24 import DEFAULT_GEAR_RATIO, PROFILE_VELOCITY_SCALE
+from linkerbot_arm._transport import protocol
+from linkerbot_arm.arm.common import _native_planning as _planning
+from linkerbot_arm.arm.h75.iq24 import (
+    DEFAULT_CURRENT_FULL_SCALE_A,
+    DEFAULT_GEAR_RATIO,
+    DEFAULT_RPM_FULL_SCALE,
+    PROFILE_VELOCITY_SCALE,
+)
 from linkerbot_arm.arm.h75.model import H75MotorConfig
 from linkerbot_arm.arm.h75.motor import SensorType
 
@@ -8,7 +15,9 @@ NUM_JOINTS = 7
 
 # H75 proximal joints (J1–J2) have a brake; distal joints do not.
 # enable/disable only send 0xF4 to these indices.
-BRAKE_JOINT_INDICES: tuple[int, ...] = (0, 1)
+BRAKE_JOINT_INDICES: tuple[int, ...] = tuple(
+    range(protocol.native.layout("h75")["brake_count"])
+)
 
 MIN_VELOCITY = 0.0
 MAX_VELOCITY = H75MotorConfig().max_velocity
@@ -17,10 +26,6 @@ MAX_VELOCITY = H75MotorConfig().max_velocity
 # minimum so 0/negative are still rejected; allow slow ramps for bench tests.
 MIN_ACCELERATION = 1e-4
 MAX_ACCELERATION = H75MotorConfig().max_acceleration
-
-# H75 protocol example values are placeholders until per-joint model table is filled in.
-DEFAULT_RPM_FULL_SCALE = 6000.0
-DEFAULT_CURRENT_FULL_SCALE_A = 33.0
 
 DEFAULT_COMBINED_INTERVAL_S = 1.0 / 300.0
 
@@ -33,15 +38,18 @@ DEFAULT_POLL_INTERVALS: dict[SensorType, float] = {
     SensorType.TEMPERATURE: 2.0,  # 0.5 Hz
 }
 
-MOVE_L_MAX_MAX_VELOCITY = 0.4
-MOVE_L_DEFAULT_MAX_VELOCITY = 0.05
-MOVE_L_MAX_MAX_ANGULAR_VELOCITY = 3.0
-MOVE_L_DEFAULT_MAX_ANGULAR_VELOCITY = 0.3
-
-MOVE_L_MAX_ACCELERATION = 1.0
-MOVE_L_DEFAULT_ACCELERATION = 0.1
-MOVE_L_MAX_ANGULAR_ACCELERATION = 1.0
-MOVE_L_DEFAULT_ANGULAR_ACCELERATION = 0.1
+(
+    MOVE_L_MAX_MAX_VELOCITY,
+    MOVE_L_MAX_MAX_ANGULAR_VELOCITY,
+    MOVE_L_MAX_ACCELERATION,
+    MOVE_L_MAX_ANGULAR_ACCELERATION,
+) = _planning.line_maxima
+(
+    MOVE_L_DEFAULT_MAX_VELOCITY,
+    MOVE_L_DEFAULT_MAX_ANGULAR_VELOCITY,
+    MOVE_L_DEFAULT_ACCELERATION,
+    MOVE_L_DEFAULT_ANGULAR_ACCELERATION,
+) = _planning.line_defaults
 
 __all__ = [
     "DEFAULT_GEAR_RATIO",

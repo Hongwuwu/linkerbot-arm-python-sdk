@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
+from linkerbot_arm._transport import protocol
 from linkerbot_arm.exceptions import StateError, ValidationError
 
 if TYPE_CHECKING:
@@ -13,7 +14,16 @@ if TYPE_CHECKING:
 
 ArmSide = Literal["left", "right"]
 ArmModel = Literal["a7", "a7lite", "p7", "h75"]
-JOINT_IDS = {"left": tuple(range(61, 68)), "right": tuple(range(51, 58))}
+_JOINT_IDS = {
+    model: {
+        side: tuple(mid for mid, _ in protocol.native.joints(model, side))
+        for side in get_args(ArmSide)
+    }
+    for model in protocol.native.models()
+    if protocol.native.layout(model)["discovery"] is not None
+}
+# Retain the original A7 side lookup for callers importing this constant.
+JOINT_IDS = _JOINT_IDS["a7"]
 
 
 class DiscoveryError(StateError):
@@ -79,8 +89,8 @@ class DiscoveryCandidate:
     @property
     def verified(self) -> bool:
         return (
-            self.model is not None
-            and self.joint_ids == JOINT_IDS[self.side]
+            self.model in _JOINT_IDS
+            and self.joint_ids == _JOINT_IDS[self.model].get(self.side)
             and not self.problems
         )
 
@@ -93,9 +103,9 @@ class DiscoveryCandidate:
         """Construct the existing SDK arm and run its normal initialization."""
         if not self.verified:
             raise DiscoveryError(f"cannot connect an unverified arm: {self!r}")
-        from linkerbot_arm.arm import A7, H75, P7, A7lite
+        from linkerbot_arm import arm
 
-        cls = {"a7": A7, "a7lite": A7lite, "p7": P7, "h75": H75}[self.model]
+        cls = getattr(arm, protocol.native.layout(self.model)["class_name"])
         return cls(
             side=self.side,
             interface_name=self.channel,

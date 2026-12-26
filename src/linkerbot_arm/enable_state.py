@@ -10,6 +10,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from linkerbot_transport import _native
+
 from .exceptions import (
     CANError,
     StateError,
@@ -139,6 +141,31 @@ class _MotorEnableFeedback:
         self._enable_receiving_lock = threading.Lock()
         self._enable_changing = False
         self._enable_since = -math.inf
+        self._status_signal = None
+        self._status_waiters = 0
+
+    def _wait_status(self, timeout_s, sample):
+        """Wait on the existing status publisher without a polling thread."""
+        with self._enable_receiving_lock:
+            if self._status_signal is None:
+                self._status_signal = _native.arm_lifecycle.status_signal()
+            self._status_waiters += 1
+        result = None
+
+        def ready():
+            nonlocal result
+            _check_enable()
+            result = sample()
+            return result is not None
+
+        try:
+            _native.arm_lifecycle.wait_status(
+                self._status_signal, timeout_s, _active_enable.get() is not None, ready
+            )
+            return result
+        finally:
+            with self._enable_receiving_lock:
+                self._status_waiters -= 1
 
     @contextmanager
     def _enable_command(self, enabled):
@@ -174,6 +201,45 @@ class _MotorEnableFeedback:
                 self._enable_feedback = sample
                 if sample.enabled is not None:
                     self._enable_seen_active = sample.enabled
+            if self._status_waiters:
+                self._status_signal.notify()
+
+    def _observe_scalar_state(self, opcode, timeout_s):
+        observe = getattr(self._dispatcher, "_read_scalar_state", None)
+        if observe is not None:
+            return observe(self._id, opcode, self._get_relay(opcode), timeout_s)
+        return None
+
+    def _query_scalar_enable_state(self, opcode, timeout_s):
+        with _enable_wait_lock(self._enable_query_lock):
+            after = time.monotonic()
+            observed = self._observe_scalar_state(opcode, timeout_s)
+            if observed is None:
+                value = self._read_register(opcode, timeout_s)[0]
+            else:
+                data, after, deadline = observed
+                value = data[0]
+            if value not in (0, 1):
+                raise StateError(
+                    f"Motor {self._id} returned invalid enable state {value}"
+                )
+
+            def current():
+                sample = self._enable_feedback
+                return (
+                    sample
+                    if sample is not None and sample.received_at >= after
+                    else None
+                )
+
+            sample = current()
+            if sample is None and observed is not None:
+                # The native observer fences the reply at TX claim. Publish it
+                # once through the primary reader, including H75 brake invalidation.
+                sample = self._wait_status(max(0, deadline - time.monotonic()), current)
+            if sample is None:
+                raise StateError(f"Motor {self._id} has no fresh enable feedback")
+            return sample
 
 
 def _warn_enable(motor, error):
@@ -197,39 +263,35 @@ def _warn_enable(motor, error):
 
 def _confirm_enable(motor):
     """Only feedback failures are nonfatal; actuator sends happen outside this."""
-    actual = None
     query = getattr(motor, "_query_enable_after_command", motor._query_enable_state)
-    for _ in range(2):
+
+    def read(timeout_s):
         try:
             _check_enable()
-            sample = query(0.1)
+            sample = query(timeout_s)
             _check_enable()
         except _CheckedSendTimeout:
             raise
         except (TimeoutError, StateError) as error:
             sample = motor._enable_feedback
-            if sample is not None and sample.fault_code:
-                raise StateError(
-                    f"Motor {motor._id} fault 0x{sample.fault_code:02X}"
-                ) from error
-            actual = None
-            reason = str(error)
-            continue
-        actual = sample.enabled
-        if sample.fault_code:
-            raise StateError(f"Motor {motor._id} fault 0x{sample.fault_code:02X}")
-        if sample.enabled:
-            motor._enabled = True
-            motor._enable_pending = False
-            return True
-        reason = sample.error or (
-            "drive reports disabled" if actual is False else "unknown drive status"
-        )
+            return (
+                None,
+                (sample.fault_code or 0) if sample is not None else 0,
+                str(error),
+            )
+        return sample.enabled, sample.fault_code or 0, sample.error or ""
+
+    native = _native.arm_lifecycle
+    try:
+        actual, reason = native.confirm_enable(motor._id, read)
+    except native.StateError as error:
+        raise StateError(str(error)) from error
     motor._enabled = actual
-    if actual is False:
+    if actual is not None:
         motor._enable_pending = False
-    _warn_enable(motor, reason)
-    return False
+    if actual is not True:
+        _warn_enable(motor, reason)
+    return actual is True
 
 
 class _ArmEnableStateMixin:
@@ -289,6 +351,17 @@ class _ArmEnableStateMixin:
             or getattr(self, "_closing", False)
             or getattr(self, "_bus_error", None) is not None
         )
+        if not connected:
+            # The link may disappear midway through a multi-axis read. Never
+            # return usable status from its previous generation.
+            joints = [
+                JointEnableState(
+                    j.motor_id,
+                    error="Arm connection is unavailable",
+                    motion_blocked_by="disconnected",
+                )
+                for j in joints
+            ]
         return ArmEnableState(tuple(joints), connected)
 
     def is_software_stopped(self) -> bool:

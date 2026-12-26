@@ -3,55 +3,53 @@ import functools
 import logging
 import math
 import threading
-import warnings
+from contextlib import ExitStack
 from dataclasses import asdict
 from typing import Literal
-
-import numpy as np
-from scipy.spatial.transform import Rotation as R
 
 from linkerbot_arm._transport import (
     _finish_cancelled_worker,
     arm_dispatcher,
     close_arm,
     exit_arm,
+    protocol,
 )
 from linkerbot_arm._transport.targets import (
     ArmMotionQueueMixin,
-    start_feedback_slots,
-    stop_feedback_slots,
     submit_targets,
 )
 from linkerbot_arm.arm.common import ControlMode, Pose, State
+from linkerbot_arm.arm.common import _lifecycle as life
+from linkerbot_arm.arm.common import _native_planning as planning
 from linkerbot_arm.arm.common._diagnostics import describe_motor
-from linkerbot_arm.arm.common._discovery import check_motors
+from linkerbot_arm.arm.common._discovery import initialize_scalar
+from linkerbot_arm.arm.common._linear_trajectory import check_line_rates, line_start
 from linkerbot_arm.arm.common._motion import (
     joint_duration,
     point_duration,
+    poses_close,
+    position_targets,
     trapezoidal_duration,
     validate_target,
 )
 from linkerbot_arm.arm.common._stream import stream_positions, wait_target_delivery
 from linkerbot_arm.arm.h75.consts import (
-    BRAKE_JOINT_INDICES,
     MOVE_L_DEFAULT_ACCELERATION,
     MOVE_L_DEFAULT_ANGULAR_ACCELERATION,
     MOVE_L_DEFAULT_MAX_ANGULAR_VELOCITY,
     MOVE_L_DEFAULT_MAX_VELOCITY,
-    MOVE_L_MAX_ACCELERATION,
-    MOVE_L_MAX_ANGULAR_ACCELERATION,
-    MOVE_L_MAX_MAX_ANGULAR_VELOCITY,
-    MOVE_L_MAX_MAX_VELOCITY,
     NUM_JOINTS,
 )
-from linkerbot_arm.comm import CanInterface, CANMessageDispatcher
+from linkerbot_arm.comm import CanInterface
 from linkerbot_arm.enable_state import (
+    _check_enable,
     _confirm_enable,
     _enable_sleep,
     _EnableInterrupted,
     _warn_enable,
 )
 from linkerbot_arm.exceptions import (
+    CANError,
     StateError,
     TimeoutError,
     ValidationError,
@@ -59,13 +57,18 @@ from linkerbot_arm.exceptions import (
 )
 from linkerbot_arm.feedback import ArmFeedback
 from linkerbot_arm.motion_timer import CancellableHomeMixin, MotionTimer
-from linkerbot_arm.polling import PollingPlan, _validate_polling_plan
+from linkerbot_arm.polling import (
+    PollingPlan,
+    _feedback_plan,
+    _start_standard,
+    _stop_standard,
+)
 from linkerbot_arm.snapshot import _ArmSnapshotMixin
 
 from ._joint_trajectory import joint_profiles, prepare_joint
 from ._linear_trajectory import plan_bounded_linear
 from .model import CurrentState, H75MotorConfig
-from .motor import H75Motor, SensorType
+from .motor import _CONTROL_MODE_MAP, H75Motor, SensorType
 
 logger = logging.getLogger(__name__)
 _HOLD_MAX_FEEDBACK_AGE_S = 0.5
@@ -89,6 +92,8 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     use get_currents() for amperes. Motion completion is an estimate, not
     feedback-confirmed arrival.
     """
+
+    _model_key = "h75"
 
     def __init__(
         self,
@@ -118,20 +123,26 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 "motor_configs must contain seven H75MotorConfig values"
             )
         self._closing = False
+        self._brake_count = protocol.native.layout(self._model_key)["brake_count"]
         self._close_lock = threading.Lock()
         with arm_dispatcher(
-            self, "h75", side, interface_name, interface_type, CANMessageDispatcher
+            self,
+            self._model_key,
+            side,
+            interface_name,
+            interface_type,
+            defer_receive=True,
         ) as self._can_dispatcher:
             self._motors = [
                 H75Motor(mid, self._can_dispatcher, **asdict(config))
-                for mid, config in zip(
-                    range(61, 68) if side == "left" else range(51, 58), configs
+                for (mid, _), config in zip(
+                    protocol.native.joints(self._model_key, side), configs
                 )
             ]
             from linkerbot_arm.arm.kinetix import ArmKinetix
 
             self._kx: ArmKinetix = ArmKinetix.from_builtin(
-                "h75", side, tcp_offset=tcp_offset, world_frame=world_frame
+                self._model_key, side, tcp_offset=tcp_offset, world_frame=world_frame
             )
             self._control_mode: ControlMode | None = None
             self._verified_control_modes = [None] * NUM_JOINTS
@@ -142,17 +153,7 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 motor._parameter_lock = self._motion_timer._lock
             self._closed: bool = False
             self._polling: bool = False
-            self._check_motors()
-            for motor in self._motors:
-                motor.read_initial_state()
-            for motor in self._motors:
-                if not motor.has_initial_data():
-                    raise StateError(
-                        f"{describe_motor(motor._id)} did not report initial data."
-                    )
-
-    def _check_motors(self) -> None:
-        check_motors(self._motors)
+            initialize_scalar(self)
 
     def _on_bus_error(self, error: Exception) -> None:
         self._bus_error = error
@@ -165,46 +166,14 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
 
     def start_polling(self, plan: PollingPlan) -> None:
         """Start the requested joint-state, current and temperature polling."""
-        _validate_polling_plan(plan, model="H75", supports_current=True)
-        self._require_connection()
-        combined_interval = 1 / plan.joint_state_hz if plan.joint_state_hz else None
-        poll_intervals = {}
-        if plan.current_hz > plan.joint_state_hz:
-            poll_intervals[SensorType.CURRENT] = 1 / plan.current_hz
-        if plan.temperature_hz:
-            poll_intervals[SensorType.TEMPERATURE] = 1 / plan.temperature_hz
-        if self._polling:
-            self.stop_polling()
-        if combined_interval is None and not poll_intervals:
-            return
-        started = []
-        slots = None
-        try:
-            if combined_interval is not None:
-                slots = start_feedback_slots(
-                    self._can_dispatcher,
-                    combined_interval,
-                    self._motors,
-                    layout="separate",
-                )
-            for motor in self._motors:
-                started.append(motor)
-                motor.start_polling(
-                    poll_intervals, combined_interval_s=combined_interval
-                )
-        except BaseException:
-            if slots is not None:
-                slots.close()
-            for motor in started:
-                motor.stop_polling()
-            raise
-        self._polling = True
+        with self._motion_timer._lock:
+            feedback = _feedback_plan("H75", plan, self._model_key)
+            self._require_connection()
+            _start_standard(self, feedback, SensorType)
 
     def stop_polling(self) -> None:
-        stop_feedback_slots(getattr(self, "_can_dispatcher", None))
-        for motor in self._motors:
-            motor.stop_polling()
-        self._polling = False
+        with self._motion_timer._lock:
+            _stop_standard(self)
 
     def is_moving(self) -> bool:
         return self._motion_timer.is_moving()
@@ -237,7 +206,7 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         reason = super()._joint_motion_block(i, position=position)
         if (
             reason is None
-            and i in BRAKE_JOINT_INDICES
+            and i < self._brake_count
             and not self._motors[i]._brake_release_sent
         ):
             return "brake_release_pending"
@@ -246,7 +215,7 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     def _require_brake_release_sent(self) -> None:
         pending = [
             f"J{i + 1}"
-            for i in BRAKE_JOINT_INDICES
+            for i in range(self._brake_count)
             if self._motors[i]._enabled is not True
             or not self._motors[i]._brake_release_sent
         ]
@@ -285,8 +254,14 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         if self.is_moving() or any(enabled):
             raise StateError("Disable H75 before changing control mode")
         self._control_mode = None
-        for i in range(len(self._motors)):
-            self._write_axis_mode(i, mode)
+        life.transition(
+            life.native.configure_modes,
+            False,
+            [int(_CONTROL_MODE_MAP[mode])] * len(self._motors),
+            self._read_axis_mode,
+            lambda: not any(enabled),
+            lambda i: self._write_axis_mode(i, mode),
+        )
         self._control_mode = mode
 
     def _read_axis_mode(self, i, *, allow_timeout=False):
@@ -334,23 +309,12 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 except (TimeoutError, StateError):
                     # Unknown is not disabled: do not rewrite its mode below.
                     enabled.append(None)
-            if all(state is True for state in enabled):
-                modes = [
-                    self._read_axis_mode(i, allow_timeout=True)
-                    for i in range(len(self._motors))
-                ]
-                known = {mode for mode in modes if mode is not None}
-                if len(known) > 1:
-                    self._control_mode = None
-                    raise StateError(
-                        "H75 drives report different modes; disable before configuring"
-                    )
+            known = life.inspect_active(self, enabled, _CONTROL_MODE_MAP, lite=False)
+            if known is not None:
                 self._require_connection()
                 if known:
-                    self._control_mode = known.pop()
-                return self._release_pending_brakes(
-                    {i for i, mode in enumerate(modes) if mode is not None}, enabled
-                )
+                    self._control_mode = self._verified_control_modes[known[0]]
+                return self._release_pending_brakes(known, enabled)
             if self.is_moving():
                 raise StateError("Cannot enable H75 during motion")
             # Invalidate a resume that is verifying drive state outside the lock.
@@ -360,25 +324,13 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             try:
                 # Preserve already active joints. Only known-disabled drives
                 # may be reconfigured; unknown drives must confirm the mode.
-                ready = set()
-                disabled = []
-                for i, (motor, state) in enumerate(zip(self._motors, enabled)):
-                    if state is False:
-                        disabled.append(i)
-                        continue
-                    actual_mode = self._read_axis_mode(i, allow_timeout=True)
-                    if actual_mode is None:
-                        continue
-                    if actual_mode != mode:
-                        raise StateError(
-                            f"Motor {motor._id}: disable before changing control mode"
-                        )
-                    ready.add(i)
-                for i in disabled:
-                    self._motors[i].reset_error()
-                for i in disabled:
-                    if self._write_axis_mode(i, mode, allow_timeout=True):
-                        ready.add(i)
+                ready = life.prepare_enable(
+                    self,
+                    enabled,
+                    [mode] * len(self._motors),
+                    _CONTROL_MODE_MAP,
+                    lite=False,
+                )
                 self._control_mode = mode
                 if (
                     getattr(self._motion_timer, "_halted", False)
@@ -386,18 +338,14 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 ):
                     # Replace the old drive reference before enabling again.
                     # Explicit enable still leaves any software stop latched.
-                    ready = set(self._seed_enable_positions(sorted(ready)))
-                confirmed = set()
-                for i, motor in enumerate(self._motors):
-                    if i not in ready:
-                        continue
-                    if enabled[i] is True:
-                        confirmed.add(i)
-                        continue
-                    attempted.append(i)
-                    motor._request_enable()
-                    if _confirm_enable(motor):
-                        confirmed.add(i)
+                    ready = self._seed_enable_positions(ready)
+                confirmed = life.enable_axes(
+                    self._motors,
+                    ready,
+                    enabled,
+                    attempted=attempted,
+                    h75=True,
+                )
                 self._release_pending_brakes(confirmed, enabled)
                 self._require_connection()
             except _EnableInterrupted:
@@ -419,85 +367,146 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             return True
 
     def _release_pending_brakes(self, confirmed, enabled_at_entry) -> bool:
-        pending = [
-            i
-            for i in BRAKE_JOINT_INDICES
-            if i in confirmed and not self._motors[i]._brake_release_sent
-        ]
-        if not pending:
-            return False
-        if self.is_moving():
-            raise StateError("Cannot release H75 brakes during motion")
-        released = False
-        for i in pending:
+        def released(i):
+            return self._motors[i]._brake_release_sent
+
+        def hold_and_confirm(i):
+            # Recovery can find an active drive behind a still-closed brake.
             motor = self._motors[i]
-            if enabled_at_entry[i] is not False:
-                # Recovery can find an active drive with an old position target
-                # behind a still-closed brake. Replace only that drive's target.
-                try:
-                    motor._read_register(SensorType.POSITION)
-                    angle = motor._fresh_position(
-                        max_age_s=_HOLD_MAX_FEEDBACK_AGE_S, complete=False
-                    )
-                except (TimeoutError, StateError) as error:
-                    logger.warning(
-                        "%s brake release deferred; holding position unavailable: %s",
-                        describe_motor(motor._id),
-                        error,
-                    )
-                    continue
-                target = motor._prepare_angle(angle)
-                motor._send_checked(target.message.data)
-                target.commit()
-                if not _confirm_enable(motor):
-                    continue
+            try:
+                motor._read_register(SensorType.POSITION)
+                angle = motor._fresh_position(
+                    max_age_s=_HOLD_MAX_FEEDBACK_AGE_S, complete=False
+                )
+            except (TimeoutError, StateError) as error:
+                logger.warning(
+                    "%s brake release deferred; holding position unavailable: %s",
+                    describe_motor(motor._id),
+                    error,
+                )
+                return False
+            target = motor._prepare_angle(angle)
+            motor._write_hold(target.message.data)
+            target.commit()
+            return _confirm_enable(motor)
+
+        rejected = None
+
+        def release(i):
+            nonlocal rejected
+            motor = self._motors[i]
             feedback = motor._enable_feedback
             if feedback is None or feedback.enabled is not True:
                 _warn_enable(
                     motor, "drive enable was not confirmed before brake release"
                 )
-                continue
-            motor.release_brake()
-            released = True
-        if released:
-            _enable_sleep(0.1)
+                return False
+            try:
+                motor.release_brake()
+            except CANError:
+                # An explicit send failure is not a release. An in-flight
+                # timeout, on the other hand, still needs compensation.
+                rejected = i
+                raise
+            return True
+
+        failures = []
+
+        def rollback(indices):
+            _check_enable()  # A concurrent stop owns any further writes.
+            for i in indices:
+                if i != rejected:
+                    self._lock_joint(i, failures)
+
+        try:
+            sent = life.transition(
+                life.native.release_brakes,
+                sorted(confirmed),
+                enabled_at_entry,
+                released,
+                self.is_moving,
+                hold_and_confirm,
+                release,
+                _enable_sleep,
+                rollback,
+                self._brake_count,
+            )
+        except BaseException as error:
+            if failures:
+                self._enable_rollback_pending = True
+                self._pause_motion_targets()
+                if isinstance(error, Exception):
+                    raise _EnableRollbackUnconfirmed(
+                        f"H75 brake release failed: {error}; rollback unconfirmed: "
+                        + "; ".join(
+                            f"{joint}: {failure}" for joint, failure in failures
+                        )
+                    ) from error
+            raise
         self._require_connection()
-        return released
+        return sent
+
+    def _lock_joint(self, i, errors):
+        try:
+            self._motors[i].lock_brake()
+            return True
+        except BaseException as error:
+            errors.append((f"joint {i + 1} brake", error))
+            logger.error(
+                "H75 joint %d brake failed; skipping its disable: %s", i + 1, error
+            )
+            return False
 
     def _disable_joints(self, indices):
         errors = []
-        failed_brakes = set()
-        for i in BRAKE_JOINT_INDICES:
-            if i not in indices:
-                continue
+        reads = {}
+
+        def disable(i):
+            motor = self._motors[i]
             try:
-                self._motors[i].lock_brake()
-            except BaseException as error:
-                failed_brakes.add(i)
-                errors.append((f"joint {i + 1} brake", error))
-                logger.error(
-                    "H75 joint %d brake failed; skipping its disable: %s", i + 1, error
-                )
-        for i in indices:
-            if i in failed_brakes:
-                continue
-            try:
-                self._motors[i].disable()
+                # Preserve custom motor callbacks. The SDK implementation can
+                # defer readback until *all* permitted axes received a stop.
+                if getattr(motor.disable, "__func__", None) is H75Motor.disable:
+                    motor._request_disable()
+                    return True
+                motor.disable()
             except BaseException as error:
                 errors.append((f"joint {i + 1} disable", error))
                 logger.error("H75 joint %d disable failed: %s", i + 1, error)
+            return False
+
+        def request(i):
+            try:
+                reads[i] = self._motors[i]._begin_disable_read(cleanup)
+                return True
+            except BaseException as error:
+                errors.append((f"joint {i + 1} disable", error))
+                return False
+
+        def confirm(i, timeout, last):
+            try:
+                self._motors[i]._confirm_disable(reads[i], timeout)
+            except BaseException as error:
+                errors.append((f"joint {i + 1} disable", error))
+                logger.error("H75 joint %d disable unconfirmed: %s", i + 1, error)
+            return True
+
+        sent = life.native.disable(
+            list(indices),
+            lambda i: self._lock_joint(i, errors),
+            disable,
+            self._brake_count,
+        )
+        with ExitStack() as cleanup:
+            life.native.confirm_stops(sent, False, request, confirm)
         return errors
 
     def disable(self) -> None:
-        with self._motion_timer._lock:
-            was_halted = getattr(self._motion_timer, "_halted", False)
-            self._pause_motion_targets()
+        with self._software_stop(disable=True):
             errors = self._disable_joints(range(len(self._motors)))
             if errors:
                 raise errors[0][1]
             self._enable_rollback_pending = False
-            if not was_halted:
-                self._release_motion_targets()
 
     def reset_error(self) -> None:
         self._require_connection()
@@ -548,9 +557,8 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         """Submit an admitted, complete position target under the motion lock."""
         self._motion_timer._require_admission()
         self._require_point_mode()
-        validate_target(self, angles, check_limits=check_limits)
         submit_targets(
-            (m._prepare_angle(a) for m, a in zip(self._motors, angles)),
+            position_targets(self, angles, check_limits=check_limits),
             use_feedback_slot=use_feedback_slot,
             latest=use_feedback_slot,
         )
@@ -788,27 +796,13 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         drive limits; optional host limits can only tighten them. CSP uses
         the same per-axis speed caps even without explicit joint parameters.
         """
-        for name, value, maximum in (
-            ("max_velocity", max_velocity, MOVE_L_MAX_MAX_VELOCITY),
-            (
-                "max_angular_velocity",
-                max_angular_velocity,
-                MOVE_L_MAX_MAX_ANGULAR_VELOCITY,
-            ),
-            ("acceleration", acceleration, MOVE_L_MAX_ACCELERATION),
-            (
-                "angular_acceleration",
-                angular_acceleration,
-                MOVE_L_MAX_ANGULAR_ACCELERATION,
-            ),
-        ):
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or not 0 < value <= maximum
-            ):
-                raise ValidationError(f"{name} must be finite and in (0, {maximum}]")
+        check_line_rates(
+            max_velocity,
+            max_angular_velocity,
+            acceleration,
+            angular_acceleration,
+            strict=True,
+        )
         target_pose = copy.deepcopy(target_pose)
         current_pose = copy.deepcopy(current_pose)
         current_angles = None if current_angles is None else list(current_angles)
@@ -842,34 +836,13 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 profiles = (
                     drive_profiles
                     if profiles is None
-                    else [
-                        [min(a, b) for a, b in zip(host, drive)]
-                        for host, drive in zip(profiles, drive_profiles)
-                    ]
+                    else planning.constrain_profiles(profiles, drive_profiles)
                 )
             if not wait_target_delivery(self):
                 return
-            if current_angles is not None:
-                validate_target(self, current_angles)
-            if current_angles is not None and current_pose is not None:
-                fk_pose = self._kx.forward_kinematics(current_angles)
-                if not self._poses_close(fk_pose, current_pose):
-                    warnings.warn(
-                        "current_pose does not match FK(current_angles). "
-                        "Using FK result instead.",
-                        stacklevel=2,
-                    )
-                    current_pose = fk_pose
-            elif current_angles is not None:
-                current_pose = self._kx.forward_kinematics(current_angles)
-            elif current_pose is not None:
-                raise ValueError(
-                    "current_angles must be provided when current_pose is specified."
-                )
-            else:
-                current_angles = self.get_angles()
-                validate_target(self, current_angles)
-                current_pose = self._kx.forward_kinematics(current_angles)
+            current_angles, current_pose = line_start(
+                self, current_angles, current_pose, validate=True
+            )
 
             # With no CSP overrides, use the default per-axis speed caps.
             # The stream waits at least one full planning interval per point.
@@ -983,7 +956,7 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 return
             with timer._lock:
                 self._closing = True
-                active_worker = not timer._worker_done.is_set()
+                active_worker = timer._stream_active
                 was_closed = self._closed
             self._disconnect_snapshots()
             primary = None
@@ -1021,11 +994,7 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     def _poses_close(
         a: Pose, b: Pose, pos_tol: float = 1e-3, rot_tol: float = 1e-2
     ) -> bool:
-        pos_diff = np.linalg.norm(np.array([a.x, a.y, a.z]) - np.array([b.x, b.y, b.z]))
-        rot_a = R.from_euler("zyx", [a.rz, a.ry, a.rx])
-        rot_b = R.from_euler("zyx", [b.rz, b.ry, b.rx])
-        rot_diff = (rot_a.inv() * rot_b).magnitude()
-        return bool(pos_diff < pos_tol and rot_diff < rot_tol)
+        return poses_close(a, b, pos_tol, rot_tol)
 
     @staticmethod
     def _trapezoidal_duration(

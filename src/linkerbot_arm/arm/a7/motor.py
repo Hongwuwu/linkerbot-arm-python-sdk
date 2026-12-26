@@ -1,19 +1,20 @@
 import logging
 import math
-import struct
 import threading
 import time
 from contextlib import nullcontext
-from enum import Enum, IntEnum
+from enum import IntEnum
 from functools import partial
 
 import can
 
-from linkerbot_arm._transport.can import subscribe_motor
+from linkerbot_arm._transport import protocol
+from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
 from linkerbot_arm._transport.reception import feedback_received_at
 from linkerbot_arm._transport.targets import (
     PreparedTarget,
     TargetQueueMixin,
+    active_arm_cycle,
     active_feedback_slots,
     send_checked,
     submit_targets,
@@ -29,7 +30,6 @@ from linkerbot_arm.arm.common.model import (
 from linkerbot_arm.comm import CANMessageDispatcher
 from linkerbot_arm.enable_state import (
     JointEnableState,
-    _enable_wait_lock,
     _MotorEnableFeedback,
 )
 from linkerbot_arm.exceptions import StateError, TimeoutError
@@ -38,42 +38,73 @@ from linkerbot_arm.periodic import PeriodicTask, scheduler_for
 from linkerbot_arm.relay import DataRelay
 
 logger = logging.getLogger(__name__)
+_REG = protocol.native.v1
 
 
 class SensorType(IntEnum):
     """Sensor types that support background polling."""
 
-    POSITION = 0x06
-    TORQUE = 0x03
-    VELOCITY = 0x05
-    TEMPERATURE = 0x5F
+    POSITION = _REG["position"]
+    TORQUE = _REG["torque"]
+    VELOCITY = _REG["velocity"]
+    TEMPERATURE = _REG["temperature"]
 
 
 class InternalSensorType(IntEnum):
-    ENABLED = 0x2B
-    CONTROL_VELOCITY = 0x1C
-    ACCELERATION = 0x1D
-    POSITION_KP = 0x19
-    VELOCITY_KP = 0x17
-    VELOCITY_KI = 0x18
-    HANDSHAKE = 0x01
+    ENABLED = _REG["read_enabled"]
+    CONTROL_VELOCITY = _REG["read_control_velocity"]
+    ACCELERATION = _REG["read_acceleration"]
+    POSITION_KP = _REG["read_position_kp"]
+    VELOCITY_KP = _REG["read_velocity_kp"]
+    VELOCITY_KI = _REG["read_velocity_ki"]
+    HANDSHAKE = _REG["handshake"]
     R_VERSION = HANDSHAKE
-    CONTROL_MODE = 0x55
+    CONTROL_MODE = _REG["read_mode"]
 
 
-class _ControlModeValue(int, Enum):
-    PP = 0x05
-
-
-_COMBINED_POLL = 0x08
-_ZERO_CURRENT_REFERENCE = bytes([_COMBINED_POLL]) + bytes(4)
+_COMBINED_POLL = _REG["zero_current"]
+_POSITION_REPLY = _REG["write_position"]
+_ZERO_CURRENT_REFERENCE = protocol.v1_write(_COMBINED_POLL, 0.0)
 _STARTUP_POLL_TIMEOUT_S = 0.1
 _FEEDBACK_LOST_S = 0.5
+_MOTION_SENSORS = (SensorType.POSITION, SensorType.VELOCITY, SensorType.TORQUE)
 
 
-_CONTROL_MODE_MAP = {
-    ControlMode.PP: _ControlModeValue.PP,
-}
+_CONTROL_MODE_MAP = {ControlMode[k]: v for k, v in protocol.native.modes("a7").items()}
+
+
+def _legacy_field(previous, index, value, received):
+    # Custom dispatchers and transports built without ArmState.
+    return JointFeedback(
+        value if index == 0 else previous.angle,
+        value if index == 1 else previous.velocity,
+        value if index == 2 else previous.torque,
+        received if index == 0 else previous.angle_received_at,
+        received if index == 1 else previous.velocity_received_at,
+        received if index == 2 else previous.torque_received_at,
+    )
+
+
+def _publish_packed(motor, identifier, received, payload):
+    data, sample = payload
+    angle, velocity, torque = sample[:3]
+    now = time.time()
+    motor._angle = AngleState(angle=angle, timestamp=now)
+    motor._velocity = VelocityState(velocity=velocity, timestamp=now)
+    motor._torque = TorqueState(torque=torque, timestamp=now)
+    motor._feedback = JointFeedback(
+        angle, velocity, torque, received, received, received
+    )
+    motor._packed_received_at = received
+    if (notify := motor._snapshot_received) is not None:
+        notify(motor)
+    if data[0] == _POSITION_REPLY:
+        motor._control_reply_received_at = received
+    else:
+        with motor._read_relays_lock:
+            relay = motor._read_relays.get(data[0])
+        if relay is not None:
+            relay.push(bytes(data[1:]))
 
 
 class A7Motor(_MotorEnableFeedback):
@@ -91,6 +122,11 @@ class A7Motor(_MotorEnableFeedback):
         self._enable_query_lock = threading.Lock()
         self._init_enable_feedback()
         self._dispatcher = dispatcher
+        self._standard_state = (
+            dispatcher._standard_state
+            if isinstance(dispatcher, ManagedCANDispatcher)
+            else None
+        )
         # Serialize lifecycle sends through their cache update. Receipt waiters
         # can wake in any order even though physical frames use one FIFO.
         self._lifecycle_lock = threading.Lock()
@@ -118,7 +154,9 @@ class A7Motor(_MotorEnableFeedback):
         self._poll_threads: list[threading.Thread] = []
         self._stop_event = threading.Event()
 
-        subscribe_motor(dispatcher, self._on_message, id)
+        subscribe_motor(
+            dispatcher, self._on_message, id, feedback=partial(_publish_packed, self)
+        )
 
     @property
     def angle(self) -> AngleState:
@@ -187,37 +225,25 @@ class A7Motor(_MotorEnableFeedback):
             or msg.is_remote_frame
             or msg.is_error_frame
             or msg.is_fd
+            or not msg.is_rx
+            or msg.bitrate_switch
             or msg.dlc != len(msg.data)
             or not 2 <= len(msg.data) <= 8
         ):
             return
         cmd = msg.data[0]
-        if cmd in (_COMBINED_POLL, 0x0A):
+        if cmd in (_COMBINED_POLL, _POSITION_REPLY):
             if len(msg.data) != 8 or self._packed_ranges is None:
                 return
             data = msg.data
-            p, v, t = self._packed_ranges
-            angle = p[0] + ((data[1] << 8) | data[2]) * p[1]
-            velocity = v[0] + ((data[3] << 4) | (data[4] >> 4)) * v[1]
-            torque = t[0] + (((data[4] & 15) << 8) | data[5]) * t[1]
             received = feedback_received_at()
-            now = time.time()
-            self._angle = AngleState(angle=angle, timestamp=now)
-            self._velocity = VelocityState(velocity=velocity, timestamp=now)
-            self._torque = TorqueState(torque=torque, timestamp=now)
-            self._feedback = JointFeedback(
-                angle, velocity, torque, received, received, received
-            )
-            self._packed_received_at = received
-            if (notify := self._snapshot_received) is not None:
-                notify(self)
-            if cmd == 0x0A:
-                self._control_reply_received_at = received
+            if self._standard_state is not None:
+                item = self._standard_state.consume(self._id, data, received)
+                if item is None:
+                    return
             else:
-                with self._read_relays_lock:
-                    relay = self._read_relays.get(cmd)
-                if relay is not None:
-                    relay.push(bytes(data[1:]))
+                item = protocol.native.v1_feedback(data, self._packed_ranges)
+            _publish_packed(self, self._id, received, (data, item))
             return
         if cmd not in (
             InternalSensorType.HANDSHAKE,
@@ -226,43 +252,27 @@ class A7Motor(_MotorEnableFeedback):
         ):
             if len(msg.data) < 5:
                 return
-            value = struct.unpack_from("<f", msg.data, 1)[0]
+            motion = cmd in _MOTION_SENSORS
+            if motion and self._standard_state is not None:
+                item = self._standard_state.consume_fields(
+                    self._id, msg.data, feedback_received_at()
+                )
+                if item is None:
+                    return
+                self._feedback = JointFeedback(*item)
+                value = item[_MOTION_SENSORS.index(cmd)]
+            else:
+                value = protocol.read_float(msg.data[1:5])
+                if motion:
+                    self._feedback = _legacy_field(
+                        self._feedback,
+                        _MOTION_SENSORS.index(cmd),
+                        value,
+                        feedback_received_at(),
+                    )
             finite = math.isfinite(value)
-            if cmd in (SensorType.POSITION, SensorType.VELOCITY, SensorType.TORQUE):
-                # Invalidate a nonfinite measurement before rejecting it from
-                # legacy register replies; the previous sample is no longer current.
-                previous = self._feedback
-                received = feedback_received_at()
-                # Avoid dataclasses.replace field discovery and a dynamic
-                # kwargs dict on every frame. Retain immutable snapshots and
-                # the independent reception times of the other two fields.
-                if cmd == SensorType.POSITION:
-                    self._feedback = JointFeedback(
-                        value,
-                        previous.velocity,
-                        previous.torque,
-                        received,
-                        previous.velocity_received_at,
-                        previous.torque_received_at,
-                    )
-                elif cmd == SensorType.VELOCITY:
-                    self._feedback = JointFeedback(
-                        previous.angle,
-                        value,
-                        previous.torque,
-                        previous.angle_received_at,
-                        received,
-                        previous.torque_received_at,
-                    )
-                else:
-                    self._feedback = JointFeedback(
-                        previous.angle,
-                        previous.velocity,
-                        value,
-                        previous.angle_received_at,
-                        previous.velocity_received_at,
-                        received,
-                    )
+            if motion:
+                # Publish invalidation before dropping a non-finite register reply.
                 if (notify := self._snapshot_received) is not None:
                     notify(self)
                 if finite:
@@ -277,6 +287,10 @@ class A7Motor(_MotorEnableFeedback):
                         self._torque = TorqueState(torque=value, timestamp=now)
             if not finite:
                 return
+            if cmd == SensorType.TEMPERATURE:
+                self._temperature = TemperatureState(
+                    temperature=value, timestamp=time.time()
+                )
         if cmd == InternalSensorType.ENABLED:
             self._publish_enable_feedback(
                 JointEnableState(
@@ -299,34 +313,40 @@ class A7Motor(_MotorEnableFeedback):
             return relay
 
     def _read_register(self, cmd: int, timeout_s: float = 1.0) -> bytes:
+        if cmd == InternalSensorType.CONTROL_MODE:
+            observed = self._observe_scalar_state(cmd, timeout_s)
+            if observed is not None:
+                return observed[0]
         relay = self._get_relay(cmd)
-        return relay.request(lambda: self._send(bytes([cmd])), timeout_s)
+        return relay.request(lambda: self._send(protocol.command(cmd)), timeout_s)
 
     def _read_register_float(self, cmd: int, timeout_s: float = 1.0) -> float:
         data = self._read_register(cmd, timeout_s)
-        return struct.unpack("<f", data[:4])[0]
+        return protocol.read_float(data[:4])
 
     def _save_params(self) -> None:
-        self._send_checked(bytes([0x0D]))
-        time.sleep(0.001)
+        protocol.maintain(self, "a7", protocol.Maintenance.SAVE, self._send_checked)
 
     def set_control_mode(self, mode: ControlMode) -> None:
         mode_byte = _CONTROL_MODE_MAP[mode]
-        self._send_checked(bytes([0x07, mode_byte]))
+        dispatcher = self._dispatcher
+        if not (
+            isinstance(dispatcher, ManagedCANDispatcher)
+            and dispatcher._write_scalar_mode(self._id, "a7", mode_byte)
+        ):
+            self._send_checked(protocol.command(_REG["write_mode"], mode_byte))
         self._position_hold_mode = mode == ControlMode.PP
 
+    def _write_enable(self, enabled):
+        dispatcher = self._dispatcher
+        if not (
+            isinstance(dispatcher, ManagedCANDispatcher)
+            and dispatcher._write_drive_enable(self._id, "a7", enabled)
+        ):
+            self._send_checked(protocol.command(_REG["write_enabled"], int(enabled)))
+
     def _query_enable_state(self, timeout_s: float = 1.0) -> JointEnableState:
-        with _enable_wait_lock(self._enable_query_lock):
-            after = time.monotonic()
-            value = self._read_register(InternalSensorType.ENABLED, timeout_s)[0]
-            if value not in (0, 1):
-                raise StateError(
-                    f"Motor {self._id} returned invalid enable state {value}"
-                )
-            sample = self._enable_feedback
-            if sample is None or sample.received_at < after:
-                raise StateError(f"Motor {self._id} has no fresh enable feedback")
-            return sample
+        return self._query_scalar_enable_state(InternalSensorType.ENABLED, timeout_s)
 
     def enable(self) -> None:
         with self._lifecycle_lock:
@@ -338,7 +358,7 @@ class A7Motor(_MotorEnableFeedback):
             with lock:
                 self._adaptive_hold_ready = False
             with self._enable_command(True):
-                self._send_checked(bytes([0x2A, 0x01]))
+                self._write_enable(True)
             with lock:
                 self._enabled = True
                 self._adaptive_hold_ready = self._position_hold_mode
@@ -355,15 +375,14 @@ class A7Motor(_MotorEnableFeedback):
                 # failed/late stop must not resume background target sends.
                 self._adaptive_hold_ready = False
             with self._enable_command(False):
-                self._send_checked(bytes([0x2A, 0x00]))
+                self._write_enable(False)
             self._enabled = False
 
     def calibrate_zero(self) -> None:
-        self._send_checked(bytes([0x87]))
-        self._save_params()
+        protocol.maintain(self, "a7", protocol.Maintenance.ZERO, self._send_checked)
 
     def reset_error(self) -> None:
-        self._send_checked(bytes([0xFE]))
+        protocol.maintain(self, "a7", protocol.Maintenance.RESET, self._send_checked)
 
     def set_angle(self, angle: float) -> None:
         submit_targets((self._prepare_angle(angle),), enforce_age=False)
@@ -372,7 +391,7 @@ class A7Motor(_MotorEnableFeedback):
         message = can.Message(
             arbitration_id=self._id,
             is_extended_id=False,
-            data=bytes([0x0A]) + struct.pack("<f", angle),
+            data=protocol.v1_write(_REG["write_position"], angle),
         )
         return PreparedTarget(
             self,
@@ -383,104 +402,109 @@ class A7Motor(_MotorEnableFeedback):
         )
 
     def set_velocity(self, velocity: float) -> None:
-        self._send_checked(bytes([0x1F]) + struct.pack("<f", velocity))
+        self._send_checked(protocol.v1_write(_REG["write_velocity"], velocity))
         self._control_velocity = VelocityState(velocity=velocity, timestamp=time.time())
 
     def set_acceleration(self, acceleration: float) -> None:
-        self._send_checked(bytes([0x20]) + struct.pack("<f", acceleration))
+        self._send_checked(protocol.v1_write(_REG["write_acceleration"], acceleration))
         self._control_acceleration = AccelerationState(
             acceleration=acceleration, timestamp=time.time()
         )
 
     def set_deceleration(self, deceleration: float) -> None:
-        self._send_checked(bytes([0x21]) + struct.pack("<f", deceleration))
+        self._send_checked(protocol.v1_write(_REG["write_deceleration"], deceleration))
 
     def set_velocity_kp(self, kp: float) -> None:
-        self._send_checked(bytes([0x10]) + struct.pack("<f", kp))
+        self._send_checked(protocol.v1_write(_REG["write_velocity_kp"], kp))
         self._velocity_kp = kp
 
     def set_velocity_ki(self, ki: float) -> None:
-        self._send_checked(bytes([0x11]) + struct.pack("<f", ki))
+        self._send_checked(protocol.v1_write(_REG["write_velocity_ki"], ki))
         self._velocity_ki = ki
 
     def set_position_kp(self, kp: float) -> None:
-        self._send_checked(bytes([0x12]) + struct.pack("<f", kp))
+        self._send_checked(protocol.v1_write(_REG["write_position_kp"], kp))
         self._position_kp = kp
 
     def read_initial_state(self, timeout_s: float = 1.0) -> None:
-        now = time.time()
-        self._angle = AngleState(
-            angle=self._read_register_float(SensorType.POSITION, timeout_s),
-            timestamp=now,
+        def read_enabled():
+            enabled = self._query_enable_state(timeout_s).enabled
+            if enabled is None:
+                raise StateError(f"Motor {self._id} has no confirmed enable state")
+            return enabled
+
+        state = protocol.lifecycle.read_parameters(
+            "a7",
+            lambda cmd: self._read_register_float(cmd, timeout_s),
+            read_enabled,
         )
-        self._velocity = VelocityState(
-            velocity=self._read_register_float(SensorType.VELOCITY, timeout_s),
-            timestamp=now,
-        )
-        self._torque = TorqueState(
-            torque=self._read_register_float(SensorType.TORQUE, timeout_s),
-            timestamp=now,
-        )
-        self._temperature = TemperatureState(
-            temperature=self._read_register_float(SensorType.TEMPERATURE, timeout_s),
-            timestamp=now,
-        )
-        self._enabled = bool(
-            self._read_register(InternalSensorType.ENABLED, timeout_s)[0]
-        )
-        self._control_angle = AngleState(
-            angle=self._read_register_float(SensorType.POSITION, timeout_s),
-            timestamp=now,
-        )
+        # The receive handler already published the latest measurements.
+        self._enabled = bool(state["enabled"])
+        self._apply_initial_state(state, time.time())
+        self._read_packed_ranges(min(timeout_s, 0.02))
+
+    def _apply_initial_state(self, state, now):
+        self._control_angle = AngleState(angle=state["target"], timestamp=now)
         self._control_velocity = VelocityState(
-            velocity=self._read_register_float(
-                InternalSensorType.CONTROL_VELOCITY, timeout_s
-            ),
-            timestamp=now,
+            velocity=state["profile_velocity"], timestamp=now
         )
         self._control_acceleration = AccelerationState(
-            acceleration=self._read_register_float(
-                InternalSensorType.ACCELERATION, timeout_s
-            ),
-            timestamp=now,
+            acceleration=state["acceleration"], timestamp=now
         )
-        self._position_kp = self._read_register_float(
-            InternalSensorType.POSITION_KP, timeout_s
+        self._position_kp = state["position_kp"]
+        self._velocity_kp = state["velocity_kp"]
+        self._velocity_ki = state["velocity_ki"]
+
+    def _apply_scalar_startup(self, state, sample, ranges):
+        now = time.time()
+        self._apply_initial_state(state, now)
+        angle, velocity, torque, enabled, at, status_at, _, temperature = sample
+        self._angle = AngleState(angle=angle, timestamp=now)
+        self._velocity = VelocityState(velocity=velocity, timestamp=now)
+        self._torque = TorqueState(torque=torque, timestamp=now)
+        self._temperature = TemperatureState(temperature=temperature, timestamp=now)
+        self._enabled = enabled
+        self._feedback = JointFeedback(
+            angle,
+            velocity,
+            torque,
+            angle_received_at=at[0],
+            velocity_received_at=at[1],
+            torque_received_at=at[2],
         )
-        self._velocity_kp = self._read_register_float(
-            InternalSensorType.VELOCITY_KP, timeout_s
+        self._packed_ranges = tuple(ranges) if ranges is not None else None
+        self._publish_enable_feedback(
+            JointEnableState(
+                self._id,
+                enabled,
+                status_at,
+                error=None if enabled is not None else "Invalid enable state",
+            )
         )
-        self._velocity_ki = self._read_register_float(
-            InternalSensorType.VELOCITY_KI, timeout_s
-        )
-        self._read_packed_ranges(min(timeout_s, 0.02))
 
     def _read_packed_ranges(self, timeout_s: float) -> None:
         """Read optional firmware capability without assuming factory ranges.
 
         Explicit float-register polling can still be used without these ranges.
-                Never write or persist drive parameters here.
+        Never write or persist drive parameters here.
         """
         self._packed_ranges = None
+        if self._standard_state is not None:
+            self._standard_state.set_ranges(
+                self._dispatcher._axis_indices[self._id], None
+            )
         try:
-            ranges = []
-            for upper_cmd, lower_cmd, maximum in (
-                (0xA8, 0xA9, 65535),
-                (0xAA, 0xAB, 4095),
-                (0xAC, 0xAD, 4095),
-            ):
-                upper = self._read_register_float(upper_cmd, timeout_s)
-                lower = self._read_register_float(lower_cmd, timeout_s)
-                if not (
-                    math.isfinite(lower) and math.isfinite(upper) and lower < upper
-                ):
-                    return
-                span = upper - lower
-                if not math.isfinite(span):
-                    return
-                ranges.append((lower, span / maximum))
+            ranges = protocol.lifecycle.read_ranges(
+                lambda cmd: self._read_register_float(cmd, timeout_s)
+            )
+            if ranges is None:
+                return
         except TimeoutError:
             return
+        if self._standard_state is not None:
+            self._standard_state.set_ranges(
+                self._dispatcher._axis_indices[self._id], ranges
+            )
         self._packed_ranges = tuple(ranges)
 
     def has_initial_data(self) -> bool:
@@ -503,7 +527,13 @@ class A7Motor(_MotorEnableFeedback):
 
     def read_version(self, timeout_s: float = 1.0) -> dict[str, str]:
         """Read firmware and hardware versions for A7 and P7 J1–J5 as ``major.minor`` strings."""
-        data = self._read_register(InternalSensorType.R_VERSION, timeout_s)
+        command = InternalSensorType.R_VERSION
+        if isinstance(self._dispatcher, ManagedCANDispatcher) and timeout_s != 0:
+            data = self._dispatcher._read_scalar_diagnostic(
+                self._id, command, self._get_relay(command), timeout_s
+            )
+        else:
+            data = self._read_register(command, timeout_s)
         if len(data) < 4:
             raise StateError(
                 f"motor {self._id} R_VERSION reply too short ({len(data)} bytes)"
@@ -528,28 +558,14 @@ class A7Motor(_MotorEnableFeedback):
             self._read_packed_ranges(_STARTUP_POLL_TIMEOUT_S)
         if self._packed_ranges is None:
             raise StateError(f"Motor {self._id}: packed ranges required for 0x08")
-
-        def read_mode():
-            return self._read_register(
-                InternalSensorType.CONTROL_MODE, _STARTUP_POLL_TIMEOUT_S
-            )[0]
-
         try:
-            mode = read_mode()
-            if mode != _ControlModeValue.PP:
-                enabled = self._read_register(
-                    InternalSensorType.ENABLED, _STARTUP_POLL_TIMEOUT_S
-                )[0]
-                if enabled != 0:
-                    raise StateError(
-                        f"Motor {self._id}: 0x08 requires PP (mode 5); "
-                        f"cannot change mode {mode} while enabled"
-                    )
-                # Some drives boot in another mode. Prepare PP while disabled
-                # without persisting it and verify before writing a reference.
-                self.set_control_mode(ControlMode.PP)
-                if read_mode() != _ControlModeValue.PP:
-                    raise StateError(f"Motor {self._id}: did not enter PP for 0x08")
+            protocol.lifecycle.prepare_v1_poll(
+                self._id,
+                lambda cmd: self._read_register(cmd, _STARTUP_POLL_TIMEOUT_S)[0],
+                lambda: self.set_control_mode(ControlMode.PP),
+            )
+        except protocol.lifecycle.StateError as error:
+            raise StateError(str(error)) from error
         except TimeoutError as error:
             raise StateError(f"Motor {self._id}: could not verify PP mode") from error
         try:
@@ -570,8 +586,30 @@ class A7Motor(_MotorEnableFeedback):
         self, intervals: dict[SensorType, float], combined_interval_s: float | None
     ) -> None:
         tasks = []
+        cycle = active_arm_cycle(self._dispatcher)
+        slots = (
+            active_feedback_slots(self._dispatcher)
+            if combined_interval_s is not None
+            else None
+        )
+        if cycle is not None:
+            monitors = []
+            if combined_interval_s is not None:
+                self._probe_current_feedback()
+                monitors.append(
+                    (
+                        self,
+                        lambda m: m._packed_received_at,
+                        "complete 0x08",
+                        _FEEDBACK_LOST_S,
+                    )
+                )
+            self._stop_event.clear()
+            cycle.poll_drive(
+                self, combined_interval_s, intervals, slots, monitors=monitors
+            )
+            return
         if combined_interval_s is not None:
-            slots = active_feedback_slots(self._dispatcher)
             relay = self._get_relay(_COMBINED_POLL)
             warned = False
 
@@ -618,7 +656,6 @@ class A7Motor(_MotorEnableFeedback):
             self._probe_current_feedback()
             tasks.append(task)
         self._stop_event.clear()
-        scheduler = scheduler_for(self._dispatcher)
         epoch = time.monotonic()
         # Distinct measurement registers on one drive can contend for reply
         # processing. Spread them within their periods, and offset the seven
@@ -654,7 +691,7 @@ class A7Motor(_MotorEnableFeedback):
                     phases[sensor_type] + joint_phase
                 )
             tasks.append(task)
-        scheduler.replace(self, tasks)
+        scheduler_for(self._dispatcher).replace(self, tasks)
 
     def _begin_poll(self, relay, cmd, interval_s, notify, *, reuse_control=True):
         # A real control reply supplies all three measurements. Reuse it for
@@ -672,7 +709,9 @@ class A7Motor(_MotorEnableFeedback):
         def send():
             message = can.Message(
                 arbitration_id=self._id,
-                data=_ZERO_CURRENT_REFERENCE if cmd == _COMBINED_POLL else bytes([cmd]),
+                data=_ZERO_CURRENT_REFERENCE
+                if cmd == _COMBINED_POLL
+                else protocol.command(cmd),
                 is_extended_id=False,
             )
             submit = getattr(self._dispatcher, "_submit_target_frames", None)
@@ -684,6 +723,9 @@ class A7Motor(_MotorEnableFeedback):
 
     def stop_polling(self) -> None:
         self._stop_event.set()
+        if (cycle := active_arm_cycle(self._dispatcher)) is not None:
+            cycle.remove(self)
+            return
         scheduler = getattr(self._dispatcher, "_arm_periodic_scheduler", None)
         if scheduler is not None:
             scheduler.remove(self)
@@ -702,7 +744,7 @@ class A7Motor(_MotorEnableFeedback):
             # The RX worker has already installed a newer complete sample.
             # Consuming an older pending query must not regress legacy getters.
             return
-        value = struct.unpack_from("<f", data)[0]
+        value = protocol.read_float(data[:4])
         now = time.time()
         match sensor_type:
             case SensorType.POSITION:
@@ -720,7 +762,7 @@ class A7Motor(_MotorEnableFeedback):
         while not self._stop_event.is_set():
             try:
                 data = relay.request(
-                    lambda: self._send(bytes([int(sensor_type)])), interval_s
+                    lambda: self._send(protocol.command(int(sensor_type))), interval_s
                 )
                 self._consume_poll(sensor_type, data)
             except TimeoutError:

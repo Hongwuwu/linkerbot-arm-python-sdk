@@ -1,4 +1,4 @@
-"""Internal backend selection; the public arm constructors stay unchanged."""
+"""Native CAN session lifecycle; the public arm constructors stay unchanged."""
 
 import logging
 import os
@@ -9,6 +9,12 @@ from linkerbot_arm.exceptions import CANError, StateError, ValidationError
 
 logger = logging.getLogger(__name__)
 _close_lock_guard = threading.Lock()
+
+
+def _validate_backend():
+    backend = os.environ.get("LINKERBOT_TRANSPORT_BACKEND", "").strip().lower()
+    if backend not in ("", "native"):
+        raise ValidationError("Only the native Transport backend is supported")
 
 
 def _stop_background(arm):
@@ -27,13 +33,7 @@ def _stop_background(arm):
 
 
 @contextmanager
-def arm_dispatcher(arm, model, side, name, backend, legacy_factory):
-    selection = os.environ.get("LINKERBOT_ARM_TRANSPORT", "cantransport")
-    if selection not in ("dispatcher", "cantransport"):
-        raise ValidationError(
-            "LINKERBOT_ARM_TRANSPORT must be 'dispatcher' or 'cantransport'"
-        )
-
+def arm_dispatcher(arm, model, side, name, backend, *, defer_receive=False):
     from .can import ManagedCANDispatcher
 
     ready = False
@@ -56,10 +56,8 @@ def arm_dispatcher(arm, model, side, name, backend, legacy_factory):
     arm._resources_closed = False
     arm._closing = False
     arm._connection_close_lock = threading.Lock()
-    dispatcher = (
-        legacy_factory(name, backend, on_bus_error=on_error)
-        if selection == "dispatcher"
-        else ManagedCANDispatcher(name, backend, model, side, on_error)
+    dispatcher = ManagedCANDispatcher(
+        name, backend, model, side, on_error, defer_receive=defer_receive
     )
     try:
         yield dispatcher
@@ -121,7 +119,7 @@ def close_arm(arm):
             with timer._lock:
                 arm._closing = True
                 timer._closing = True
-                active_worker = not timer._worker_done.is_set()
+                active_worker = timer._stream_active
         if disconnect := getattr(arm, "_disconnect_snapshots", None):
             disconnect()
         primary = None

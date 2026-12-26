@@ -187,7 +187,7 @@ class CANFDBackend(Protocol):
     frames, and clean up. Concrete implementations in this package:
 
     - ``CANFDInterface`` (``ctypes_backend.py``) — vendor ``libcanbus.so`` /
-      ``HCanbus.dll``, the original backend used by L30 and O20.
+      ``HCanbus.dll``, the original backend used by L30.
     - ``SocketCANFDBackend`` (``socketcan_backend.py``) — Linux SocketCAN in
       CAN FD mode via python-can.
 

@@ -5,6 +5,8 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 
+from linkerbot_transport import _native
+
 from linkerbot_arm.exceptions import StateError
 
 
@@ -29,24 +31,29 @@ class MotionTimer:
         self._enable_lock = threading.Lock()
         self._enable_cancel = None
         self._stops_in_progress = 0
-        self._event = threading.Event()
-        self._cancel_event = threading.Event()
+        self._disables_in_progress = 0
+        self._event = _native.ArmMotionClock()
         self._external_cancel: threading.Event | None = None
-        self._timer: threading.Timer | None = None
-        self._generation = 0
-        self._stream_active = False
-        self._worker_done = threading.Event()
-        self._worker_done.set()
         self._worker_ident = None
         self._worker_error = None
         self._closing = False
         self._halted = False
-        self._event.set()  # not moving initially
 
     def _begin_worker(self):
         self._worker_ident = threading.get_ident()
         self._worker_error = None
-        self._worker_done.clear()
+
+    @property
+    def _stream_active(self):
+        return self._event.reserved()
+
+    @_stream_active.setter
+    def _stream_active(self, active):
+        if active:
+            if not self._event.reserve():
+                raise StateError("Cannot start new motion while arm is moving")
+        else:
+            self._event.release()
 
     def _is_worker_thread(self):
         return self._worker_ident == threading.get_ident()
@@ -57,7 +64,7 @@ class MotionTimer:
         # Older Windows locks do not interrupt an unbounded wait for Python
         # signal handlers. Return to Python periodically without releasing the
         # worker's resources or treating a timeout as completion.
-        while not self._worker_done.wait(timeout=0.05):
+        while not self._event.wait_released(0.05):
             pass
         if report_error and self._worker_error is not None:
             raise self._worker_error
@@ -77,22 +84,7 @@ class MotionTimer:
             if self._external_cancel is not None and self._external_cancel.is_set():
                 self.cancel()
                 return
-            self._cancel_event.clear()
-            if self._timer is not None:
-                self._timer.cancel()
-            self._generation += 1
-            generation = self._generation
-            self._event.clear()
-            self._timer = threading.Timer(duration, self._on_done, args=(generation,))
-            self._timer.daemon = True
-            self._timer.start()
-
-    def _on_done(self, generation: int) -> None:
-        with self._lock:
-            if generation != self._generation:
-                return
-            self._timer = None
-            self._event.set()
+            self._event.start(duration)
 
     def is_moving(self) -> bool:
         """Return whether motion is in progress."""
@@ -106,45 +98,73 @@ class MotionTimer:
         if timeout is not None:
             _validate_timeout(timeout, name="timeout")
         external = self._external_cancel
-        if external is None:
+        if external is None and timeout is not None and timeout <= 0.1:
             return self._event.wait(timeout)
         # Cancellable home must also wake if the stop request arrives before
-        # the stop worker gets to the SDK. This does not send a hardware stop.
+        # the stop worker gets to the SDK. Return to the interpreter for Python
+        # signal handling during long waits, including on Windows.
         import time
 
         deadline = None if timeout is None else time.monotonic() + timeout
+        quantum = 0.01 if external is not None else 0.1
         while not self._event.is_set():
-            if external.is_set():
+            if external is not None and external.is_set():
                 self.cancel()
                 return True
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 return False
-            self._event.wait(0.01 if remaining is None else min(0.01, remaining))
+            if self._event.wait(
+                quantum if remaining is None else min(quantum, remaining)
+            ):
+                return True
         return True
 
     def cancel(self) -> None:
         """Cancel the timer and mark motion as done immediately."""
         with self._lock:
-            self._cancel_event.set()
-            self._generation += 1
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
-            self._event.set()
+            try:
+                self._event.request_cancel()
+            finally:
+                self._event.set()
+
+    def _planner_cancel(self):
+        """Use a Python callback only for an external cancellation signal."""
+        if self._external_cancel is not None:
+            return lambda: self._wait_cancelled(0)
+        return self._event
+
+    def _wait_receipt(self, receipt, guard=None):
+        """Wake on terminal delivery or cancellation, not on each CAN frame."""
+        if not receipt.done():
+            # Bind only the native clock, never this timer or the live arm.
+            # A late notification from a cancelled path cannot complete a
+            # newer one: only that path's own receipt determines completion.
+            receipt.add_done_callback(self._event.notify_delivery)
+            while not receipt.done():
+                # Periodically return for user-owned Events and Python signals.
+                timeout = 0.002 if self._external_cancel is not None else 0.1
+                if self._event.wait_cancelled(timeout, True) or self._wait_cancelled(0):
+                    return False
+                if guard is not None:
+                    guard()
+        return not self._wait_cancelled(0)
 
     def _wait_cancelled(self, timeout: float) -> bool:
         """Interrupt a host-streaming delay without confusing timer expiry."""
-        return self._cancel_event.wait(timeout) or (
+        cancelled = (
+            self._event.wait_cancelled(timeout)
+            if timeout > 0
+            else self._event.cancelled()
+        )
+        return cancelled or (
             self._external_cancel is not None and self._external_cancel.is_set()
         )
 
     def _run_unless_cancelled(self, action: Callable[[], None]) -> bool:
         """Serialize target admission with cancellation, never physical I/O."""
         with self._lock:
-            if self._cancel_event.is_set() or (
-                self._external_cancel is not None and self._external_cancel.is_set()
-            ):
+            if self._wait_cancelled(0):
                 return False
             action()
             return True
@@ -182,20 +202,8 @@ class MotionTimer:
         Handoff to the timer is atomic with target admission; failed/cancelled
         planning releases busy state only after the planner has unwound.
         """
-        with self._lock:
-            self._require_admission()
-            if guard is not None:
-                guard()
-            if self.is_moving():
-                raise StateError("Cannot start new motion while arm is moving")
-            self._stream_active = True
-            self._begin_worker()
-            self._generation += 1
-            self._cancel_event.clear()
-            self._event.clear()
-        started = False
-        try:
-            if self._wait_cancelled(0):
+        with self._stream_scope(guard=guard) as active:
+            if not active or self._wait_cancelled(0):
                 return
             target = plan()
             with self._lock:
@@ -208,19 +216,10 @@ class MotionTimer:
                 action(target)
                 if self._wait_cancelled(0):
                     return
-                self._stream_active = False
-                self.start(seconds)
-                started = True
-        except BaseException as error:
-            self._worker_error = error
-            raise
-        finally:
-            with self._lock:
-                self._stream_active = False
-                if not started:
-                    self._event.set()
-                self._worker_ident = None
-                self._worker_done.set()
+                # Keep the reservation until the worker bookkeeping is also
+                # complete, including a zero-duration target.
+                self._require_admission()
+                self._event.handoff(seconds)
 
     @contextmanager
     def _stream_scope(self, *, guard=None):
@@ -234,27 +233,21 @@ class MotionTimer:
             self._require_admission()
             if guard is not None:
                 guard()
-            if self.is_moving():
-                raise StateError("Cannot start new motion while arm is moving")
             self._stream_active = True
             self._begin_worker()
-            self._generation += 1
-            self._cancel_event.clear()
-            self._event.clear()
-            active = self._external_cancel is None or not self._external_cancel.is_set()
-            if not active:
-                self._cancel_event.set()
         try:
+            with self._lock:
+                active = not self._wait_cancelled(0)
+                if not active:
+                    self._event.request_cancel()
             yield active
         except BaseException as error:
             self._worker_error = error
             raise
         finally:
             with self._lock:
-                self._stream_active = False
-                self._event.set()
                 self._worker_ident = None
-                self._worker_done.set()
+                self._stream_active = False
 
     def _run_stream(self, action: Callable, *, blocking: bool, guard=None):
         """Reserve a stream before returning; async failures remain on the owner."""
