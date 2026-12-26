@@ -4,7 +4,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import can
@@ -26,12 +26,14 @@ pytestmark = pytest.mark.usefixtures("native_cycle_timer")
 
 
 @contextmanager
-def virtual_arm(model):
+def virtual_arm(model, *, native_loopback=False):
     name = f"arm-safety-{uuid.uuid4().hex}"
     kind = "a7_lite" if model is A7lite else model.__name__.lower()
+    backend = "fake" if native_loopback else "virtual"
+    peer_context = nullcontext() if native_loopback else VirtualBus(channel=name)
     with (
-        VirtualBus(channel=name) as peer,
-        ManagedCANDispatcher(name, "virtual", kind, "right") as dispatcher,
+        peer_context as peer,
+        ManagedCANDispatcher(name, backend, kind, "right") as dispatcher,
     ):
         if model is H75:
             arm = H75.__new__(H75)
@@ -549,8 +551,11 @@ def test_fault_revokes_last_native_ticket_after_plan_publication(slotted, held_w
 
 @pytest.mark.parametrize("model", [A7, P7, H75])
 def test_concurrent_stop_and_replacement_keep_one_grid(model, monkeypatch):
+    # The 10 ms replacement grid must dispatch even while Python is busy.
+    # No simulated peer is needed here; use the native loopback so that
+    # python-can cannot block the writer waiting for the GIL.
     with (
-        virtual_arm(model) as (arm, dispatcher, peer),
+        virtual_arm(model, native_loopback=True) as (arm, dispatcher, _),
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         for motor in arm._motors:
@@ -594,10 +599,9 @@ def test_concurrent_stop_and_replacement_keep_one_grid(model, monkeypatch):
         close()  # A second cleanup of the old owner cannot unpublish the new grid.
         assert dispatcher._feedback_slots is replacement
         arm.set_angles([0.0] * 7)
-        assert (
-            dispatcher._last_target_receipt.result(timeout=1).outcome
-            is SendOutcome.DISPATCHED
-        )
+        receipt = dispatcher._last_target_receipt
+        assert receipt.result(timeout=1).outcome is SendOutcome.DISPATCHED
+        assert receipt.sent_frames == 7
 
 
 def test_native_poll_and_checked_send_run_while_observer_is_blocked():
