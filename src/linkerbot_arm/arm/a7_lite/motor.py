@@ -1,28 +1,18 @@
-import struct
+import math
 import threading
 import time
 from enum import Enum
 
 import can
+from linkerbot_transport._native_tx import monotonic
 
-from linkerbot_arm._transport.can import subscribe_motor
+from linkerbot_arm._transport import protocol
+from linkerbot_arm._transport.can import ManagedCANDispatcher, subscribe_motor
 from linkerbot_arm._transport.reception import feedback_received_at
 from linkerbot_arm._transport.targets import (
     PreparedTarget,
     send_checked,
     submit_targets,
-)
-from linkerbot_arm.arm.a7_lite.consts import (
-    MIT_KD_MAX,
-    MIT_KD_MIN,
-    MIT_KP_MAX,
-    MIT_KP_MIN,
-    MIT_P_MAX,
-    MIT_P_MIN,
-    MIT_T_MAX,
-    MIT_T_MIN,
-    MIT_V_MAX,
-    MIT_V_MIN,
 )
 from linkerbot_arm.arm.common import ControlMode
 from linkerbot_arm.arm.common.model import (
@@ -35,7 +25,6 @@ from linkerbot_arm.arm.common.model import (
 from linkerbot_arm.comm import CANMessageDispatcher
 from linkerbot_arm.enable_state import (
     JointEnableState,
-    _enable_sleep,
     _enable_wait_lock,
     _MotorEnableFeedback,
 )
@@ -44,9 +33,10 @@ from linkerbot_arm.exceptions import TimeoutError as ArmTimeoutError
 from linkerbot_arm.feedback import JointFeedback
 from linkerbot_arm.relay import DataRelay
 
-_MASTER_ID = 0xFD
-_REPORT_OFF = bytes.fromhex("0102030405060000")
-_APP_CODE_VERSION_INDEX = 0x1003
+_REG = protocol.native.lite
+_MASTER_ID = _REG["master_id"]
+_REPORT_OFF = protocol.lite_command(_REG["report_off"])
+_APP_CODE_VERSION_INDEX = _REG["version"]
 
 
 class CommType(int, Enum):
@@ -67,19 +57,87 @@ def float_to_uint(x: float, x_min: float, x_max: float, bits: int) -> int:
 
     Matches the A7 Lite protocol manual ``float_to_uint`` helper used for MIT packing.
     """
-    if x > x_max:
-        x = x_max
-    elif x < x_min:
-        x = x_min
-    span = x_max - x_min
-    return int((x - x_min) * ((1 << bits) - 1) / span)
+    if x_max == x_min:
+        raise ZeroDivisionError("float division by zero")
+    return int(
+        protocol.checked(
+            protocol.native.lite_quantize, x, x_min, x_max, (1 << bits) - 1
+        )
+    )
+
+
+def _position_target(motor, angle, identifier, data):
+    return PreparedTarget(
+        motor,
+        can.Message(arbitration_id=identifier, is_extended_id=True, data=data),
+        {"_control_angle": AngleState(angle=angle, timestamp=time.time())},
+    )
+
+
+def _begin_drive_query(motor):
+    after = monotonic()
+    previous = motor._drive_status
+    dispatcher = motor._dispatcher
+    if motor._lite_state is not None and motor._id << 8 in dispatcher._axis_indices:
+        return after, previous, dispatcher._begin_lite_status(motor._id)
+    sent = motor._send_checked(CommType.Type24, _REPORT_OFF)
+    if sent is not None and sent.claimed_at_s is not None:
+        after = max(after, sent.claimed_at_s)
+    return after, previous, None
+
+
+def _finish_drive_query(motor, query, timeout_s):
+    after, previous, probe = query
+    if probe is not None:
+        deadline = monotonic() + timeout_s
+        try:
+            after = motor._dispatcher._finish_lite_status(probe, timeout_s)
+        except ArmTimeoutError as error:
+            raise ArmTimeoutError(
+                f"Motor {motor._id} drive state read timed out"
+            ) from error
+        timeout_s = max(0, deadline - monotonic())
+
+    def current():
+        sample = motor._drive_status
+        # A new report can share a timestamp with the cached report.
+        if sample is not None and sample is not previous and sample[0] >= after:
+            _, state, fault = sample
+            if state not in (0, 2):
+                raise StateError(
+                    f"Motor {motor._id} drive state {state} is not stopped or enabled"
+                )
+            return state == 2, fault
+
+    result = motor._wait_status(timeout_s, current)
+    if result is None:
+        raise ArmTimeoutError(f"Motor {motor._id} drive state read timed out")
+    return result
+
+
+def _check_drive_query(motor, query, timeout, enabled, fault_free, last):
+    try:
+        if query is None:
+            actual, fault = motor._query_drive_state()
+        else:
+            actual, fault = _finish_drive_query(motor, query, timeout)
+    except ArmTimeoutError:
+        if not last:
+            return False
+        raise
+    if actual == enabled and (not fault_free or not fault):
+        return True
+    if not last:
+        return False
+    expected = "enabled" if enabled else "stopped"
+    raise StateError(
+        f"Motor {motor._id} did not confirm {expected} (fault 0x{fault:02X})"
+    )
 
 
 class A7liteMotor(_MotorEnableFeedback):
     _CONTROL_MODE_MAP = {
-        ControlMode.PP: 0x01,
-        ControlMode.MIT: 0x00,
-        ControlMode.CSP: 0x05,
+        ControlMode[k]: v for k, v in protocol.native.modes("a7_lite").items()
     }
 
     def __init__(self, id: int, dispatcher: CANMessageDispatcher) -> None:
@@ -91,6 +149,11 @@ class A7liteMotor(_MotorEnableFeedback):
         self._enable_query_lock = threading.Lock()
         self._init_enable_feedback()
         self._dispatcher = dispatcher
+        self._lite_state = (
+            getattr(dispatcher, "_lite_state", None)
+            if isinstance(dispatcher, ManagedCANDispatcher)
+            else None
+        )
         self._angle: AngleState
         self._control_angle: AngleState
         self._velocity: VelocityState
@@ -109,7 +172,13 @@ class A7liteMotor(_MotorEnableFeedback):
         self._read_relays: dict[int, DataRelay[bytes]] = {}
         self._read_relays_lock = threading.Lock()
 
-        subscribe_motor(dispatcher, self._on_message, id, extended=True)
+        subscribe_motor(
+            dispatcher,
+            self._on_message,
+            id,
+            extended=True,
+            feedback=self._apply_feedback,
+        )
 
     @property
     def angle(self) -> AngleState:
@@ -175,10 +244,7 @@ class A7liteMotor(_MotorEnableFeedback):
         return self._mit_kd
 
     def _generate_arbitration_id(self, comm_type: CommType) -> int:
-        motor_id_part = self._id & 0xFF
-        master_id_part = _MASTER_ID << 8
-        comm_type_part = (comm_type & 0x1F) << 24
-        return motor_id_part | master_id_part | comm_type_part
+        return protocol.native.lite_id(self._id, int(comm_type))
 
     def _send(self, comm_type: CommType, data: bytes) -> None:
         msg = can.Message(
@@ -188,8 +254,8 @@ class A7liteMotor(_MotorEnableFeedback):
         )
         self._dispatcher.send(msg)
 
-    def _send_checked(self, comm_type: CommType, data: bytes) -> None:
-        send_checked(
+    def _send_checked(self, comm_type: CommType, data: bytes):
+        return send_checked(
             self._dispatcher,
             can.Message(
                 arbitration_id=self._generate_arbitration_id(comm_type),
@@ -199,11 +265,11 @@ class A7liteMotor(_MotorEnableFeedback):
         )
 
     def set_control_mode(self, mode: ControlMode) -> None:
-        self._write_register_u32(0x7005, self._CONTROL_MODE_MAP[mode])
+        self._write_register_u32(_REG["mode"], self._CONTROL_MODE_MAP[mode])
 
     def _read_run_mode(self) -> int:
         try:
-            return self._read_register(0x7005, timeout_s=0.1)[0]
+            return self._read_register(_REG["mode"], timeout_s=0.1)[0]
         except TimeoutError as error:
             raise ArmTimeoutError(
                 f"Motor {self._id} run_mode read timed out"
@@ -211,46 +277,27 @@ class A7liteMotor(_MotorEnableFeedback):
 
     def _query_drive_state(self, timeout_s: float = 0.1) -> tuple[bool, int]:
         """Read a new status using the same report-OFF request as polling."""
-        after = time.monotonic()
-        previous = self._drive_status
-        self._send_checked(CommType.Type24, _REPORT_OFF)
-        deadline = time.monotonic() + timeout_s
-        while True:
-            sample = self._drive_status
-            # A new report can share a timestamp with the cached report.
-            if sample is not None and sample is not previous and sample[0] >= after:
-                _, state, fault = sample
-                if state not in (0, 2):
-                    raise StateError(
-                        f"Motor {self._id} drive state {state} is not stopped or enabled"
-                    )
-                return state == 2, fault
-            if time.monotonic() >= deadline:
-                raise ArmTimeoutError(f"Motor {self._id} drive state read timed out")
-            _enable_sleep(0.001)
+        return _finish_drive_query(self, _begin_drive_query(self), timeout_s)
 
     def _query_enable_state(self, timeout_s: float = 1.0) -> JointEnableState:
         # Observing enable must never change the active-report configuration.
         # Use a fresh report from the existing stream or wait for its next frame.
-        deadline = time.monotonic() + timeout_s
-        while True:
+        def current():
             sample = self._enable_feedback
             if sample is not None:
                 if sample.is_fresh():
                     return sample
-                if (
-                    sample.enabled is None
-                    and time.monotonic() - sample.received_at <= 0.5
-                ):
+                if sample.enabled is None and monotonic() - sample.received_at <= 0.5:
                     return sample
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ArmTimeoutError(f"Motor {self._id} has no current enable report")
-            _enable_sleep(min(0.001, remaining))
+
+        sample = self._wait_status(timeout_s, current)
+        if sample is None:
+            raise ArmTimeoutError(f"Motor {self._id} has no current enable report")
+        return sample
 
     def _query_enable_after_command(self, timeout_s: float) -> JointEnableState:
         with _enable_wait_lock(self._enable_query_lock):
-            after = time.monotonic()
+            after = monotonic()
             previous = self._enable_feedback
             self._query_drive_state(timeout_s)
             sample = self._enable_feedback
@@ -262,66 +309,56 @@ class A7liteMotor(_MotorEnableFeedback):
         # Type2 frames aren't tagged with their originating request. If a
         # queued poll observed the transition too early, re-read once without
         # repeating the actuator command.
-        for attempt in range(2):
-            try:
-                actual, fault = self._query_drive_state()
-            except ArmTimeoutError:
-                if attempt == 0:
-                    continue
-                raise
-            if actual == enabled and (not fault_free or not fault):
+        for last in (False, True):
+            if _check_drive_query(self, None, 0.1, enabled, fault_free, last):
                 return
-        expected = "enabled" if enabled else "stopped"
-        raise StateError(
-            f"Motor {self._id} did not confirm {expected} (fault 0x{fault:02X})"
-        )
 
     def enable(self) -> None:
         with self._enable_command(True):
-            self._send_checked(CommType.Type3, bytes(8))
+            self._write_enable(True)
 
     def disable(self) -> None:
         with self._enable_command(False):
-            self._send_checked(CommType.Type4, bytes(8))
+            self._write_enable(False)
         self._enabled = False
 
+    def _write_enable(self, enabled):
+        dispatcher = self._dispatcher
+        if self._lite_state is not None and self._id << 8 in dispatcher._axis_indices:
+            dispatcher._write_lite_enable(self._id, enabled)
+        else:
+            kind = CommType.Type3 if enabled else CommType.Type4
+            self._send_checked(kind, protocol.lite_command(int(kind)))
+
     def calibrate_zero(self) -> None:
-        self._send_checked(CommType.Type6, b"\x01" + bytes(7))
-        self._save_params()
-        time.sleep(0.001)
+        protocol.maintain(self, "a7_lite", protocol.Maintenance.ZERO)
 
     def reset_error(self) -> None:
         with self._enable_command(False):
-            self._send_checked(CommType.Type4, b"\x01" + bytes(7))
+            protocol.maintain(self, "a7_lite", protocol.Maintenance.RESET)
 
     def set_angle(self, angle: float) -> None:
         submit_targets((self._prepare_angle(angle),), enforce_age=False)
 
     def _prepare_angle(self, angle: float) -> PreparedTarget:
-        message = can.Message(
-            arbitration_id=self._generate_arbitration_id(CommType.Type18),
-            is_extended_id=True,
-            data=struct.pack("<HHf", 0x7016, 0, angle),
-        )
-        return PreparedTarget(
+        return _position_target(
             self,
-            message,
-            {
-                "_control_angle": AngleState(angle=angle, timestamp=time.time()),
-            },
+            angle,
+            self._generate_arbitration_id(CommType.Type18),
+            protocol.lite_register(_REG["position"], protocol.float_word(angle)),
         )
 
     def set_limit_spd(self, limit_spd: float) -> None:
         """CSP velocity limit (``0x7017``), rad/s."""
-        self._write_register_float(0x7017, limit_spd)
+        self._write_register_float(_REG["velocity_limit"], limit_spd)
         self._limit_spd = limit_spd
 
     def set_velocity(self, velocity: float) -> None:
-        self._write_register_float(0x7024, velocity)
+        self._write_register_float(_REG["profile_velocity"], velocity)
         self._control_velocity = VelocityState(velocity=velocity, timestamp=time.time())
 
     def set_acceleration(self, acceleration: float) -> None:
-        self._write_register_float(0x7025, acceleration)
+        self._write_register_float(_REG["profile_acceleration"], acceleration)
         self._control_acceleration = AccelerationState(
             acceleration=acceleration, timestamp=time.time()
         )
@@ -346,16 +383,9 @@ class A7liteMotor(_MotorEnableFeedback):
         )
 
     def _prepare_mit(self, position, velocity, kp, kd, torque=0.0) -> PreparedTarget:
-        p_u = float_to_uint(position, MIT_P_MIN, MIT_P_MAX, 16)
-        v_u = float_to_uint(velocity, MIT_V_MIN, MIT_V_MAX, 16)
-        kp_u = float_to_uint(kp, MIT_KP_MIN, MIT_KP_MAX, 16)
-        kd_u = float_to_uint(kd, MIT_KD_MIN, MIT_KD_MAX, 16)
-        t_u = float_to_uint(torque, MIT_T_MIN, MIT_T_MAX, 16)
-
-        arbitration_id = (
-            ((CommType.Type1 & 0x1F) << 24) | ((t_u & 0xFFFF) << 8) | (self._id & 0xFF)
+        arbitration_id, data = protocol.checked(
+            protocol.native.mit, self._id, position, velocity, kp, kd, torque
         )
-        data = struct.pack(">HHHH", p_u, v_u, kp_u, kd_u)
         msg = can.Message(
             arbitration_id=arbitration_id,
             data=data,
@@ -373,19 +403,19 @@ class A7liteMotor(_MotorEnableFeedback):
         )
 
     def set_position_kp(self, kp: float) -> None:
-        self._write_register_float(0x701E, kp)
+        self._write_register_float(_REG["position_kp"], kp)
         self._loc_kp = kp
 
     def set_velocity_kp(self, kp: float) -> None:
-        self._write_register_float(0x701F, kp)
+        self._write_register_float(_REG["velocity_kp"], kp)
         self._speed_kp = kp
 
     def set_velicity_ki(self, ki: float) -> None:
-        self._write_register_float(0x7020, ki)
+        self._write_register_float(_REG["velocity_ki"], ki)
         self._speed_ki = ki
 
     def set_velocity_filt_gain(self, gain: float) -> None:
-        self._write_register_float(0x7021, gain)
+        self._write_register_float(_REG["velocity_filter"], gain)
         self._speed_filt_gain = gain
 
     def has_reporting_data(self) -> bool:
@@ -395,16 +425,26 @@ class A7liteMotor(_MotorEnableFeedback):
         )
 
     def start_reporting(self) -> None:
-        self._send_checked(CommType.Type24, b"\x01\x02\x03\x04\x05\x06\x01\x00")
+        dispatcher = self._dispatcher
+        if not (
+            isinstance(dispatcher, ManagedCANDispatcher)
+            and dispatcher._write_lite_reporting(self._id)
+        ):
+            self._send_checked(CommType.Type24, protocol.lite_command(24, True))
 
     def _write_register(self, register: int, value: bytes) -> None:
-        self._send_checked(CommType.Type18, struct.pack("<HH", register, 0) + value)
+        dispatcher = self._dispatcher
+        if not (
+            isinstance(dispatcher, ManagedCANDispatcher)
+            and dispatcher._write_lite_register(self._id, register, value)
+        ):
+            self._send_checked(CommType.Type18, protocol.lite_register(register, value))
 
     def _write_register_float(self, register: int, value: float) -> None:
-        self._write_register(register, struct.pack("<f", value))
+        self._write_register(register, protocol.float_word(value))
 
     def _write_register_u32(self, register: int, value: int) -> None:
-        self._write_register(register, struct.pack("<I", value))
+        self._write_register(register, protocol.unsigned_word(value))
 
     def _read_register(self, register: int, timeout_s: float = 1.0) -> bytes:
         # One relay per address prevents a late reply to another register from
@@ -413,19 +453,38 @@ class A7liteMotor(_MotorEnableFeedback):
             relay = self._read_relays.get(register)
             if relay is None:
                 relay = self._read_relays[register] = DataRelay()
+        relay._validate_timeout(timeout_s)
+        dispatcher = self._dispatcher
+        if (
+            self._lite_state is not None
+            and self._id << 8 in dispatcher._axis_indices
+            and 0 < timeout_s < threading.TIMEOUT_MAX
+        ):
+            with relay._request_ownership(timeout_s) as deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ArmTimeoutError("No data received within 0ms")
+                return dispatcher._read_lite_register(
+                    dispatcher._axis_indices[self._id << 8],
+                    register,
+                    remaining,
+                )
         return relay.request(
-            lambda: self._send(
-                CommType.Type17, struct.pack("<HH", register, 0) + bytes(4)
-            ),
+            lambda: self._send(CommType.Type17, protocol.lite_register(register)),
             timeout_s,
         )
 
     def _read_register_float(self, register: int, timeout_s: float = 1.0) -> float:
         data = self._read_register(register, timeout_s)
-        return struct.unpack("<f", data)[0]
+        value = protocol.read_float(data)
+        if not math.isfinite(value):
+            raise StateError(
+                f"Motor {self._id} returned non-finite register 0x{register:04x}"
+            )
+        return value
 
     def _save_params(self) -> None:
-        self._send_checked(CommType.Type22, b"\x01\x02\x03\x04\x05\x06\x07\x08")
+        protocol.maintain(self, "a7_lite", protocol.Maintenance.SAVE)
 
     def read_version(self, timeout_s: float = 1.0) -> dict[str, str | None]:
         """Read A7 Lite AppCodeVersion (Type17, index ``0x1003``) as ``a.b.c.d``."""
@@ -443,27 +502,31 @@ class A7liteMotor(_MotorEnableFeedback):
     def check_alive(self, timeout_s: float = 0.02) -> bool:
         """Check if the motor responds on the CAN bus."""
         try:
-            self._read_register(0x7016, timeout_s)
+            self._read_register(_REG["position"], timeout_s)
             return True
         except TimeoutError:
             return False
 
     def read_initial_state(self, timeout_s: float = 1.0) -> None:
         now = time.time()
-        self._control_angle = AngleState(
-            angle=self._read_register_float(0x7016, timeout_s), timestamp=now
+        state = protocol.lifecycle.read_parameters(
+            "a7_lite", lambda cmd: self._read_register_float(cmd, timeout_s)
         )
+        self._apply_initial_state(state, now)
+
+    def _apply_initial_state(self, state, now):
+        self._control_angle = AngleState(angle=state["target"], timestamp=now)
         self._control_velocity = VelocityState(
-            velocity=self._read_register_float(0x7024, timeout_s), timestamp=now
+            velocity=state["profile_velocity"], timestamp=now
         )
         self._control_acceleration = AccelerationState(
-            acceleration=self._read_register_float(0x7025, timeout_s), timestamp=now
+            acceleration=state["acceleration"], timestamp=now
         )
-        self._loc_kp = self._read_register_float(0x701E, timeout_s)
-        self._speed_kp = self._read_register_float(0x701F, timeout_s)
-        self._speed_ki = self._read_register_float(0x7020, timeout_s)
-        self._speed_filt_gain = self._read_register_float(0x7021, timeout_s)
-        self._limit_spd = self._read_register_float(0x7017, timeout_s)
+        self._loc_kp = state["position_kp"]
+        self._speed_kp = state["velocity_kp"]
+        self._speed_ki = state["velocity_ki"]
+        self._speed_filt_gain = state["velocity_filter"]
+        self._limit_spd = state["velocity_limit"]
 
     def _on_message(self, msg: can.Message) -> None:
         arb_id = msg.arbitration_id
@@ -475,6 +538,8 @@ class A7liteMotor(_MotorEnableFeedback):
             or msg.is_remote_frame
             or msg.is_error_frame
             or msg.is_fd
+            or not msg.is_rx
+            or msg.bitrate_switch
             or msg.dlc != 8
             or len(msg.data) != 8
         ):
@@ -482,34 +547,36 @@ class A7liteMotor(_MotorEnableFeedback):
         comm_type = (arb_id >> 24) & 0x1F
 
         if comm_type == CommType.Type17:
-            status = (arb_id >> 16) & 0xFF
-            if status == 0x00 and (arb_id & 0xFF) == _MASTER_ID:
-                register = struct.unpack_from("<H", msg.data)[0]
-                with self._read_relays_lock:
-                    relay = self._read_relays.get(register)
-                if relay is not None:
-                    relay.push(bytes(msg.data[4:8]))
+            reply = protocol.native.lite_reply(self._id, arb_id, msg.data)
+            if reply is None:
+                return
+            register, value = reply
+            with self._read_relays_lock:
+                relay = self._read_relays.get(register)
+            if relay is not None:
+                relay.push(value)
             return
 
-        if comm_type not in (CommType.Type2, CommType.Type24):
-            return
-        if comm_type == CommType.Type2 and (arb_id & 0xFF) != _MASTER_ID:
-            return
-
-        state = (arb_id >> 22) & 3
-        self._enabled = state == 2
-        self._fault_code = (arb_id >> 16) & 63
         received = feedback_received_at()
-        now = time.time()
-        raw_angle, raw_velocity, raw_torque, raw_temp = struct.unpack(">HHHH", msg.data)
+        if self._lite_state is not None:
+            sample = self._lite_state.consume(arb_id, msg.data, received, msg.is_rx)
+        else:
+            sample = protocol.native.lite_feedback(
+                arb_id, msg.data, received, self._type2_sample[0]
+            )
+        if sample is None:
+            return
+        self._apply_feedback(arb_id, received, sample)
 
-        angle = raw_angle / 65535.0 * 25.14 - 12.57
-        velocity = raw_velocity / 65535.0 * 66.0 - 33.0
-        torque = raw_torque / 65535.0 * 28.0 - 14.0
+    def _apply_feedback(self, arb_id, received, sample):
+        state, fault, angle, velocity, torque, temperature, type2_count = sample
+        self._enabled = state == 2
+        self._fault_code = fault
+        now = time.time()
         self._angle = AngleState(angle=angle, timestamp=now)
         self._velocity = VelocityState(velocity=velocity, timestamp=now)
         self._torque = TorqueState(torque=torque, timestamp=now)
-        self._temperature = TemperatureState(temperature=raw_temp / 10.0, timestamp=now)
+        self._temperature = TemperatureState(temperature=temperature, timestamp=now)
         # Publish one immutable frame after every component has been decoded.
         self._feedback = JointFeedback(
             angle=angle,
@@ -521,10 +588,11 @@ class A7liteMotor(_MotorEnableFeedback):
         )
         if (notify := self._snapshot_received) is not None:
             notify(self)
-        if comm_type == CommType.Type2:
+        if arb_id >> 24 == CommType.Type2:
             # Publish the sequence and receive time together for the poll worker.
-            self._type2_sample = (self._type2_sample[0] + 1, received)
+            self._type2_sample = (type2_count, received)
         if (arb_id & 0xFF) == _MASTER_ID:
+            self._drive_status = (received, state, self._fault_code)
             self._publish_enable_feedback(
                 JointEnableState(
                     self._id,
@@ -534,4 +602,3 @@ class A7liteMotor(_MotorEnableFeedback):
                     None if state in (0, 2) else f"Unsupported drive state {state}",
                 )
             )
-            self._drive_status = (received, state, self._fault_code)

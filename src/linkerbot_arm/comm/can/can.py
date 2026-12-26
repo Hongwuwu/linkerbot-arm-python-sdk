@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import can
 from linkerbot_transport import SendReceipt, TransmitArbiter
+from linkerbot_transport._native_tx import monotonic
 from linkerbot_transport.can.can import (
     DEFAULT_MAX_CONSECUTIVE_ERRORS as DEFAULT_MAX_CONSECUTIVE_ERRORS,
 )
@@ -103,7 +104,7 @@ class CANMessageDispatcher(TargetQueueMixin, _TransportDispatcher):
                 self._arm_callbacks.remove(callback)
 
     def _receive_message(self, message: can.Message) -> None:
-        received_at_s = time.monotonic()
+        received_at_s = monotonic()
         with self._arm_callbacks_lock:
             callbacks = tuple(self._arm_callbacks)
         with reception_time(received_at_s):

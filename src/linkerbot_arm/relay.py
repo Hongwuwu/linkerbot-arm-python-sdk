@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Generic, TypeVar, cast
 
 from linkerbot_arm.enable_state import (
@@ -16,6 +17,21 @@ from linkerbot_arm.exceptions import TimeoutError, ValidationError
 T = TypeVar("T")
 
 _SENTINEL = object()
+
+
+def _wait_ready(event, timeout_s):
+    """Keep both single and grouped register waits interruptible by stop."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        _check_enable()
+        budget = max(0.0, deadline - time.monotonic())
+        if _active_enable.get() is not None:
+            budget = min(budget, _ENABLE_WAIT_SLICE_S)
+        if event.wait(min(budget, threading.TIMEOUT_MAX)):
+            _check_enable()
+            return True
+        if time.monotonic() >= deadline:
+            return False
 
 
 class DataRelay(Generic[T]):
@@ -55,6 +71,20 @@ class DataRelay(Generic[T]):
         """
         if not callable(send):
             raise ValidationError("send must be callable")
+        with self._request_ownership(timeout_s) as deadline:
+            waiter = self._register_waiter()
+            send_completed = False
+            try:
+                send()
+                send_completed = True
+            finally:
+                if not send_completed:
+                    self._discard_waiter(waiter)
+            return self._wait_for(waiter, max(0.0, deadline - time.monotonic()))
+
+    @contextmanager
+    def _request_ownership(self, timeout_s: float):
+        """Share one request slot and deadline with the native transaction."""
         self._validate_timeout(timeout_s)
         deadline = time.monotonic() + timeout_s
         while True:
@@ -74,15 +104,7 @@ class DataRelay(Generic[T]):
                 raise TimeoutError(
                     f"Request ownership not available within {timeout_s * 1000:.0f}ms"
                 )
-            waiter = self._register_waiter()
-            send_completed = False
-            try:
-                send()
-                send_completed = True
-            finally:
-                if not send_completed:
-                    self._discard_waiter(waiter)
-            return self._wait_for(waiter, max(0.0, deadline - time.monotonic()))
+            yield deadline
         finally:
             self._request_lock.release()
 
@@ -138,20 +160,9 @@ class DataRelay(Generic[T]):
         timeout_s: float,
     ) -> T:
         event, result_holder = waiter
-        deadline = time.monotonic() + timeout_s
         try:
-            while True:
-                _check_enable()
-                budget = max(0.0, deadline - time.monotonic())
-                if _active_enable.get() is not None:
-                    budget = min(budget, _ENABLE_WAIT_SLICE_S)
-                if event.wait(min(budget, threading.TIMEOUT_MAX)):
-                    _check_enable()
-                    if result_holder["data"] is not _SENTINEL:
-                        return cast(T, result_holder["data"])
-                    break
-                if time.monotonic() >= deadline:
-                    break
+            if _wait_ready(event, timeout_s) and result_holder["data"] is not _SENTINEL:
+                return cast(T, result_holder["data"])
             raise TimeoutError(f"No data received within {timeout_s * 1000:.0f}ms")
         finally:
             self._discard_waiter(waiter)

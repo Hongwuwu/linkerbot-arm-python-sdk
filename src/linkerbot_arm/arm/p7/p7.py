@@ -1,19 +1,15 @@
 import functools
 import math
 import time
-import warnings
 from typing import Literal
 
-import numpy as np
-from scipy.spatial.transform import Rotation as R
+from linkerbot_transport import SendOutcome
+from linkerbot_transport._native_tx import monotonic
 
-from linkerbot_arm.enable_state import _confirm_enable, _enable_sleep
 from linkerbot_arm.feedback import ArmFeedback, read_feedback
-from linkerbot_arm._transport import arm_dispatcher, close_arm, exit_arm
+from linkerbot_arm._transport import arm_dispatcher, close_arm, exit_arm, protocol
 from linkerbot_arm._transport.targets import (
     ArmMotionQueueMixin,
-    start_feedback_slots,
-    stop_feedback_slots,
     submit_position_targets,
     submit_targets,
 )
@@ -27,33 +23,38 @@ from linkerbot_arm.arm.p7.consts import (
     MOVE_L_DEFAULT_ANGULAR_ACCELERATION,
     MOVE_L_DEFAULT_MAX_ANGULAR_VELOCITY,
     MOVE_L_DEFAULT_MAX_VELOCITY,
-    MOVE_L_MAX_ACCELERATION,
-    MOVE_L_MAX_ANGULAR_ACCELERATION,
-    MOVE_L_MAX_MAX_ANGULAR_VELOCITY,
-    MOVE_L_MAX_MAX_VELOCITY,
     NUM_JOINTS,
 )
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 from linkerbot_arm.arm.common import ControlMode, Pose, State
-from linkerbot_arm.arm.common._diagnostics import describe_motor
-from linkerbot_arm.arm.common._discovery import check_motors
-from linkerbot_arm.arm.common._lifecycle import disable_motors
+from linkerbot_arm.arm.common import _native_planning as native
+from linkerbot_arm.arm.common._discovery import initialize_scalar
+from linkerbot_arm.arm.common._joint_trajectory import plan_independent_joints
+from linkerbot_arm.arm.common._lifecycle import disable_position, enable_position
+from linkerbot_arm.arm.common._linear_trajectory import check_line_rates, line_start
 from linkerbot_arm.arm.common._motion import (
     _point_target_interval,
     joint_duration,
+    poses_close,
+    position_targets,
     trapezoidal_duration,
     validate_target,
 )
 from linkerbot_arm.arm.common._stream import (
     _TargetDelay,
-    WAYPOINT_INTERVAL,
     plan_linear,
     stream_targets,
+    write_owned_profile,
 )
-from linkerbot_arm.comm import CanInterface, CANMessageDispatcher
+from linkerbot_arm.comm import CanInterface
 from linkerbot_arm.exceptions import StateError, ValidationError
 from linkerbot_arm.motion_timer import CancellableHomeMixin, MotionTimer
-from linkerbot_arm.polling import PollingPlan, _validate_polling_plan
+from linkerbot_arm.polling import (
+    PollingPlan,
+    _feedback_plan,
+    _start_standard,
+    _stop_standard,
+)
 from linkerbot_arm.snapshot import _ArmSnapshotMixin
 
 # Joint-space waypoint streaming interval (matches A7's move_l interval).
@@ -108,6 +109,8 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     waypoints that both motor types track in lock-step.
     """
 
+    _model_key = "p7"
+
     def __init__(
         self,
         side: Literal["left", "right"],
@@ -125,50 +128,39 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             )
         self._apply_v2_current_loop_patch = apply_v2_current_loop_patch
         with arm_dispatcher(
-            self, "p7", side, interface_name, interface_type, CANMessageDispatcher
+            self,
+            self._model_key,
+            side,
+            interface_name,
+            interface_type,
+            defer_receive=True,
         ) as self._can_dispatcher:
-            # Per-side single bus. IDs 51-57 (right) / 61-67 (left). Joints 0-4
-            # use the V1 motor protocol (A7Motor); joints 5-6 use the V2 motor
-            # protocol (MotorV2). The list order matches the URDF joint order
-            # R1..R7 / L1..L7.
-            motor_ids = list(range(61, 68) if side == "left" else range(51, 58))
+            drives = {"a7": A7Motor, "p7": MotorV2}
             self._motors: list[A7Motor | MotorV2] = [
-                *(A7Motor(mid, self._can_dispatcher) for mid in motor_ids[:5]),
-                *(MotorV2(mid, self._can_dispatcher) for mid in motor_ids[5:]),
+                drives[drive](mid, self._can_dispatcher)
+                for mid, drive in protocol.native.joints(self._model_key, side)
             ]
             from linkerbot_arm.arm.kinetix import ArmKinetix
 
             self._kx: ArmKinetix = ArmKinetix.from_builtin(
-                "p7", side, tcp_offset=tcp_offset, world_frame=world_frame
+                self._model_key, side, tcp_offset=tcp_offset, world_frame=world_frame
             )
             self._control_mode: ControlMode | None = None
             self._motion_timer = MotionTimer()
             self._stream_target_state = None
             self._closed: bool = False
             self._polling: bool = False
-            self._check_motors()
-            self._ensure_v2_ptm_mode()
-            # Temporary removable patch: current-loop Flash before heartbeats.
-            self._ensure_v2_current_loop_patch()
-            for motor in self._motors:
-                motor.read_initial_state()
-            for motor in self._motors:
-                if not motor.has_initial_data():
-                    raise StateError(
-                        f"{describe_motor(motor._id)} did not report initial data."
-                    )
-            for motor in self._motors:
-                if isinstance(motor, MotorV2):
-                    motor._probe_state_query()
 
-    def _check_motors(self) -> None:
-        check_motors(self._motors)
+            def prepare_wrists():
+                self._ensure_v2_ptm_mode()
+                self._ensure_v2_current_loop_patch()
+
+            initialize_scalar(self, prepare_wrists)
 
     def _ensure_v2_ptm_mode(self) -> None:
         """Ensure P-T-M on V2 joints before initial feedback and heartbeats."""
-        for motor in self._motors:
-            if isinstance(motor, MotorV2):
-                motor.ensure_ptm_mode()
+        for i in protocol.native.layout(self._model_key)["watchdog_axes"]:
+            self._motors[i].ensure_ptm_mode()
 
     def _ensure_v2_current_loop_patch(self) -> None:
         """Optional temporary Id/Iq Flash patch; see ``v2_current_loop_patch``."""
@@ -189,43 +181,14 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
 
     def start_polling(self, plan: PollingPlan) -> None:
         """Start the requested polling and keep the idle wrist watchdog serviced."""
-        _validate_polling_plan(plan, model="P7")
-        self._require_target_connection()
-        combined_interval = 1 / plan.joint_state_hz if plan.joint_state_hz else None
-        poll_intervals = {}
-        if plan.temperature_hz:
-            poll_intervals[SensorType.TEMPERATURE] = 1 / plan.temperature_hz
-        if self._polling:
-            self.stop_polling()
-        started = []
-        slots = None
-        try:
-            if combined_interval is not None:
-                slots = start_feedback_slots(
-                    self._can_dispatcher, combined_interval, self._motors
-                )
-            # FA includes temperature; a single stream satisfies both.
-            wrist_rate = max(plan.joint_state_hz, plan.temperature_hz)
-            for motor in self._motors:
-                if isinstance(motor, MotorV2):
-                    started.append(motor)
-                    motor._start_planned_polling(1 / wrist_rate if wrist_rate else None)
-                elif combined_interval is not None or poll_intervals:
-                    started.append(motor)
-                    motor._start_polling(poll_intervals, combined_interval)
-        except BaseException:
-            if slots is not None:
-                slots.close()
-            for motor in started:
-                motor.stop_polling()
-            raise
-        self._polling = True
+        with self._motion_timer._lock:
+            feedback = _feedback_plan("P7", plan, self._model_key)
+            self._require_target_connection()
+            _start_standard(self, feedback, SensorType)
 
     def stop_polling(self) -> None:
-        stop_feedback_slots(getattr(self, "_can_dispatcher", None))
-        for motor in self._motors:
-            motor.stop_polling()
-        self._polling = False
+        with self._motion_timer._lock:
+            _stop_standard(self)
 
     def is_moving(self) -> bool:
         return self._motion_timer.is_moving()
@@ -244,35 +207,10 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             self._require_target_connection()
             if self.is_moving():
                 raise StateError("Cannot enable P7 during an SDK motion")
-            with self._holding_targets():
-                self._reset_stream_target()
-                self.reset_error()
-                control_mode = (
-                    self._control_mode
-                    if self._control_mode is not None
-                    else ControlMode.PP
-                )
-                self.set_control_mode(control_mode)
-            candidates = range(len(self._motors))
-            if self._motion_timer._halted:
-                candidates = self._seed_enable_positions(candidates)
-            for i in candidates:
-                self._motors[i].enable()
-            _enable_sleep(0.1)
-            # Readback can wait for an absent drive. Do not hold the shared
-            # target lock here: healthy motors still need their idle heartbeat.
-            for i in candidates:
-                _confirm_enable(self._motors[i])
-            # Enabling a drive does not release a software stop.
+            enable_position(self, self._reset_stream_target)
 
     def disable(self) -> None:
-        with self._motion_timer._lock:
-            was_halted = getattr(self._motion_timer, "_halted", False)
-            self._pause_motion_targets()
-            self._reset_stream_target()
-            disable_motors(self._motors)
-            if not was_halted:
-                self._release_motion_targets()
+        disable_position(self, self._reset_stream_target)
 
     def reset_error(self) -> None:
         for motor in self._motors:
@@ -288,13 +226,7 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         """Stream a seven-joint target in radians; replace any unstarted target."""
         with self._motion_timer._lock:
             self._require_direct_target()
-            validate_target(self, angles)
-            submit_position_targets(
-                (
-                    motor._prepare_angle(angle)
-                    for motor, angle in zip(self._motors, angles)
-                ),
-            )
+            submit_position_targets(position_targets(self, angles))
 
     def _set_angles(self, angles: list[float], *, check_limits: bool = True) -> None:
         """Admit one position batch; external targets follow configured joint limits.
@@ -339,15 +271,12 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             else:
                 state = None if owned else self._limit_stream_target(angles)
             accepted = angles if owned else state[0]
-            validate_target(self, accepted, check_limits=check_limits)
-            submit_targets(
-                (
-                    motor._prepare_angle(angle)
-                    for motor, angle in zip(self._motors, accepted)
-                ),
+            receipt = submit_targets(
+                position_targets(self, accepted, check_limits=check_limits),
                 use_feedback_slot=not owned,
             )
             self._stream_target_state = state
+            self._stream_target_receipt = None if owned else receipt
 
     def _require_target_connection(self) -> None:
         if getattr(self, "_closed", False) or (
@@ -358,10 +287,20 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
 
     def _reset_stream_target(self) -> None:
         self._stream_target_state = None
+        self._stream_target_receipt = None
 
     def _limit_stream_target(self, target):
-        now = time.monotonic()
+        now = monotonic()
         previous = getattr(self, "_stream_target_state", None)
+        receipt = getattr(self, "_stream_target_receipt", None)
+        if (
+            receipt is not None
+            and receipt.done()
+            and receipt.outcome is not SendOutcome.DISPATCHED
+        ):
+            # An expired, cancelled or superseded send is not a measured
+            # reference. Restart the ramp at the next real joint position.
+            previous = None
         positions = self.get_angles() if previous is None else previous[0]
         speeds = self.get_control_velocities()
         accelerations = self.get_control_acceleration()
@@ -372,34 +311,13 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         elapsed = max(0.0, now - previous[2])
         if elapsed == 0:
             return (list(positions), list(previous[1]), previous[2])
-        dt = elapsed
-        limited, velocities = [], []
-        for position, velocity, goal, speed, acceleration in zip(
-            positions, previous[1], target, speeds, accelerations
-        ):
-            error = goal - position
-            if error == 0 and velocity == 0:
-                limited.append(position)
-                velocities.append(0.0)
-                continue
-            if not math.isfinite(acceleration) or acceleration <= 0:
-                raise StateError("Streaming motion requires positive acceleration")
-            # Reserve a deceleration step near the target instead of endlessly
-            # oscillating across it. A target reversal still brakes gradually.
-            braking_speed = (
-                math.sqrt((acceleration * dt) ** 2 + 2 * acceleration * abs(error))
-                - acceleration * dt
+        try:
+            limited, velocities = native.limit_stream_target(
+                positions, previous[1], target, speeds, accelerations, elapsed
             )
-            desired = math.copysign(min(speed, braking_speed, abs(error) / dt), error)
-            change = acceleration * dt
-            next_velocity = max(velocity - change, min(velocity + change, desired))
-            delta = next_velocity * dt
-            next_position = position + delta
-            limited.append(next_position)
-            # Derive both this velocity and the next cycle's acceleration from
-            # the same accepted position/time samples, including long pauses.
-            velocities.append((next_position - position) / elapsed)
-        return (limited, velocities, now)
+        except ValueError as error:
+            raise StateError(str(error)) from error
+        return limited, velocities, now
 
     @_guard_configuration
     def set_velocities(self, velocities: list[float]) -> None:
@@ -412,6 +330,10 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 raise ValidationError(
                     f"Joint {i} velocity {v} out of range [{MIN_VELOCITY}, {MAX_VELOCITY}]"
                 )
+        if write_owned_profile(
+            self, velocities, velocity=True, motor_types=(A7Motor, MotorV2)
+        ):
+            return
         for motor, velocity in zip(self._motors, velocities):
             motor.set_velocity(velocity)
 
@@ -426,6 +348,10 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
                 raise ValidationError(
                     f"Joint {i} acceleration {a} out of range [{MIN_ACCELERATION}, {MAX_ACCELERATION}]"
                 )
+        if write_owned_profile(
+            self, accelerations, velocity=False, motor_types=(A7Motor, MotorV2)
+        ):
+            return
         for motor, acceleration in zip(self._motors, accelerations):
             motor.set_acceleration(acceleration)
             motor.set_deceleration(acceleration)
@@ -526,41 +452,14 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             ) from error
         if self._motion_timer._wait_cancelled(0):
             return
-        # Each joint's original trapezoid is slowed to the longest duration;
-        # this lowers both velocity and acceleration while synchronizing arrival.
-        profiles = [
-            self._kx._trap_params(abs(goal - position), speed, acceleration)
-            for position, goal, speed, acceleration in zip(
-                start, target_joints, speeds, accelerations
-            )
-        ]
-        steps = max(1, math.ceil(duration / WAYPOINT_INTERVAL))
-
-        def waypoints():
-            for step in range(1, steps + 1):
-                t = min(step * WAYPOINT_INTERVAL, duration)
-                yield [
-                    goal
-                    if duration == 0
-                    else position
-                    + (goal - position)
-                    * self._kx._trap_s(
-                        t * profile[3] / duration,
-                        profile[0],
-                        profile[1],
-                        profile[2],
-                        acceleration,
-                        abs(goal - position),
-                    )
-                    for position, goal, acceleration, profile in zip(
-                        start, target_joints, accelerations, profiles
-                    )
-                ]
+        waypoints = plan_independent_joints(
+            self._kx, start, target_joints, speeds, accelerations, duration
+        )
 
         try:
             stream_targets(
                 self,
-                waypoints(),
+                waypoints,
                 max_velocity=MAX_VELOCITY,
                 max_acceleration=MAX_ACCELERATION,
                 settle=blocking,
@@ -599,46 +498,18 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         current_pose: Pose | None = None,
         current_angles: list[float] | None = None,
     ) -> None:
-        if not (0 < max_velocity <= MOVE_L_MAX_MAX_VELOCITY):
-            raise ValidationError(
-                f"max_velocity {max_velocity} out of range (0, {MOVE_L_MAX_MAX_VELOCITY}]"
-            )
-        if not (0 < max_angular_velocity <= MOVE_L_MAX_MAX_ANGULAR_VELOCITY):
-            raise ValidationError(
-                f"max_angular_velocity {max_angular_velocity} out of range (0, {MOVE_L_MAX_MAX_ANGULAR_VELOCITY}]"
-            )
-        if not (0 < acceleration <= MOVE_L_MAX_ACCELERATION):
-            raise ValidationError(
-                f"acceleration {acceleration} out of range (0, {MOVE_L_MAX_ACCELERATION}]"
-            )
-        if not (0 < angular_acceleration <= MOVE_L_MAX_ANGULAR_ACCELERATION):
-            raise ValidationError(
-                f"angular_acceleration {angular_acceleration} out of range (0, {MOVE_L_MAX_ANGULAR_ACCELERATION}]"
-            )
+        check_line_rates(
+            max_velocity, max_angular_velocity, acceleration, angular_acceleration
+        )
 
         with self._motion_timer._stream_scope(
             guard=self._require_joints_ready
         ) as active:
             if not active:
                 return
-            if current_angles is not None and current_pose is not None:
-                fk_pose = self._kx.forward_kinematics(current_angles)
-                if not self._poses_close(fk_pose, current_pose):
-                    warnings.warn(
-                        "current_pose does not match FK(current_angles). "
-                        "Using FK result instead.",
-                        stacklevel=2,
-                    )
-                    current_pose = fk_pose
-            elif current_angles is not None:
-                current_pose = self._kx.forward_kinematics(current_angles)
-            elif current_pose is not None:
-                raise ValueError(
-                    "current_angles must be provided when current_pose is specified."
-                )
-            else:
-                current_angles = self.get_angles()
-                current_pose = self._kx.forward_kinematics(current_angles)
+            current_angles, current_pose = line_start(
+                self, current_angles, current_pose
+            )
 
             waypoints = plan_linear(
                 self,
@@ -723,11 +594,7 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
     def _poses_close(
         a: Pose, b: Pose, pos_tol: float = 1e-3, rot_tol: float = 1e-2
     ) -> bool:
-        pos_diff = np.linalg.norm(np.array([a.x, a.y, a.z]) - np.array([b.x, b.y, b.z]))
-        rot_a = R.from_euler("zyx", [a.rz, a.ry, a.rx])
-        rot_b = R.from_euler("zyx", [b.rz, b.ry, b.rx])
-        rot_diff = (rot_a.inv() * rot_b).magnitude()
-        return bool(pos_diff < pos_tol and rot_diff < rot_tol)
+        return poses_close(a, b, pos_tol, rot_tol)
 
     @staticmethod
     def _trapezoidal_duration(

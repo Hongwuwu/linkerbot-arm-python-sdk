@@ -3,15 +3,89 @@
 import logging
 import math
 import time
+from itertools import islice
 
 from linkerbot_transport import SendOutcome
 
+from linkerbot_arm._transport.protocol import checked
 from linkerbot_arm._transport.targets import TargetQueueMixin
-from linkerbot_arm.arm.common._motion import _point_target_interval, validate_target
+from linkerbot_arm.arm.common import _native_planning as native
+from linkerbot_arm.arm.common._motion import (
+    _check_target_shape,
+    _point_target_interval,
+    position_targets,
+    validate_target,
+)
+from linkerbot_arm.arm.common.model import AccelerationState, VelocityState
+from linkerbot_arm.enable_state import _active_enable, _check_enable
 from linkerbot_arm.exceptions import CANError, StateError
 
 logger = logging.getLogger(__name__)
 WAYPOINT_INTERVAL = 0.01
+_WINDOW = 64
+
+
+def write_owned_profile(arm, values, *, velocity, motor_types):
+    """Use the shared native writer for the SDK worker's temporary settings."""
+    from linkerbot_arm._transport.can import ManagedCANDispatcher
+
+    dispatcher = getattr(arm, "_can_dispatcher", None)
+    if (
+        not isinstance(dispatcher, ManagedCANDispatcher)
+        or not arm._motion_timer._is_worker_thread()
+        or _active_enable.get() is not None
+    ):
+        return False
+    motors = arm._motors
+    indices = dispatcher._axis_indices
+    if len(motors) != len(indices):
+        return False
+    methods = (
+        ("set_velocity",) if velocity else ("set_acceleration", "set_deceleration")
+    )
+    for axis, motor in enumerate(motors):
+        if type(motor) not in motor_types or motor._dispatcher is not dispatcher:
+            return False
+        if indices.get(motor._id, indices.get(motor._id << 8)) != axis:
+            return False
+        if any(name in vars(motor) for name in methods):
+            return False
+
+    values = tuple(values)
+
+    def publish(axis):
+        stamp = time.time()
+        if velocity:
+            motors[axis]._control_velocity = VelocityState(
+                velocity=values[axis],
+                timestamp=stamp,
+            )
+        else:
+            motors[axis]._control_acceleration = AccelerationState(
+                acceleration=values[axis],
+                timestamp=stamp,
+            )
+
+    dispatcher._write_lifecycle(
+        native.write_motion_profile, dispatcher._device, values, velocity, publish
+    )
+    return True
+
+
+class _JointSamples:
+    """Lazy monotone joint profile, bounded by its two endpoints."""
+
+    def __init__(self, samples, count, start, goal, path=None):
+        self.path = path
+        self.samples = samples
+        self.count = count
+        self.bounds = (tuple(start), tuple(goal))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.samples)
 
 
 class _TargetDelay(Exception):
@@ -23,8 +97,28 @@ class _TargetDelay(Exception):
 
 def plan_linear(arm, current_pose, current_angles, target_pose, **kwargs):
     """Finish and validate the whole plan before modifying drive parameters."""
+    kx = arm._kx
+    # Do not import the optional Pinocchio stack for custom planners.
+    if hasattr(type(kx), "_can_batch_line") and kx._can_batch_line():
+        line = kx._make_line(
+            current_pose, target_pose, waypoint_interval=WAYPOINT_INTERVAL, **kwargs
+        )
+        _check_target_shape(arm, current_angles)
+        if line.duration == 0:
+            validate_target(arm, current_angles)
+        return checked(
+            line.sample_joints,
+            kx._native_kinematics,
+            current_angles,
+            kx.get_joint_limits(),
+            kwargs.get("ik_tolerance", 1e-4),
+            arm._motion_timer._planner_cancel(),
+            None if kx._builtin else kx._line_fallback,
+            True,  # Keep the solved points in the native plan.
+        )
+
     waypoints = []
-    for waypoint in arm._kx.plan_move_l(
+    for waypoint in kx.plan_move_l(
         current_pose,
         current_angles,
         target_pose,
@@ -73,12 +167,9 @@ def _read_limits(
             ("deceleration", decelerations, min_acceleration, max_acceleration)
         )
     for name, values, minimum, maxima in fields:
-        if len(values) != len(arm._motors) or any(
-            not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or not minimum <= value <= maximum
-            for value, maximum in zip(values, maxima)
-        ):
+        if not all(
+            isinstance(v, (int, float)) for v in values
+        ) or not native.valid_profile(values, maxima, minimum):
             raise StateError(
                 f"Cannot restore invalid control {name}; set valid limits before motion"
             )
@@ -101,9 +192,14 @@ def wait_target_delivery(arm):
         with dispatcher._target_lock:
             receipt = dispatcher._last_target_receipt
         if receipt is not None:
-            while not receipt.done():
-                if timer._wait_cancelled(0.001):
+            if dispatcher._arm_cycle is not None:
+                if not timer._wait_receipt(receipt):
                     return False
+            else:
+                # A synchronous custom dispatcher can drive its own clock.
+                while not receipt.done():
+                    if timer._wait_cancelled(0.001):
+                        return False
             if timer._wait_cancelled(0):
                 return False
             try:
@@ -113,6 +209,158 @@ def wait_target_delivery(arm):
             if result.outcome is not SendOutcome.DISPATCHED:
                 raise CANError(f"Position target was not dispatched: {result.outcome}")
     return not timer._wait_cancelled(0)
+
+
+def _native_positions(
+    arm, cycle, waypoints, *, check_limits, settle, profile, before_first_target
+):
+    """Submit one immutable native path, or windows for a custom sampler."""
+    timer = arm._motion_timer
+
+    def encode(point):
+        angles = list(point)
+        return angles, position_targets(arm, angles, check_limits=check_limits)
+
+    if isinstance(waypoints, _JointSamples):
+        count = waypoints.count
+        # Each joint interpolates monotonically between these extrema. Check
+        # register representability before the first send, even for a long move.
+        preflight = waypoints.bounds
+    else:
+        count = len(waypoints)
+        # Cartesian paths can reverse; validate the whole path before admission.
+        preflight = waypoints
+    if not count:
+        return
+    first = arm._motors[0]
+    state = getattr(first, "_standard_state", None) or getattr(
+        first, "_lite_state", None
+    )
+    source = waypoints.path if isinstance(waypoints, _JointSamples) else waypoints
+    path = None
+    if state is not None and source is not None:
+        _check_target_shape(arm, preflight[0])
+        limits = arm._kx.get_joint_limits() if check_limits else None
+        if check_limits and (limits is None or len(limits) != len(arm._motors)):
+            raise StateError("Joint limit count must match the joint count")
+        try:
+            path = checked(
+                native.arm_path,
+                state,
+                source,
+                [motor._id for motor in arm._motors],
+                limits,
+            )
+            if not checked(path.preflight, timer._planner_cancel()):
+                return
+        except TypeError:
+            # Preserve indexed SDK diagnostics without a Python pass in the common case.
+            for point in preflight:
+                validate_target(arm, point, check_limits=check_limits)
+            raise
+    elif count > _WINDOW:
+        for point in preflight:
+            if timer._wait_cancelled(0):
+                return
+            encode(point)
+
+    samples = iter(waypoints)
+
+    def window():
+        positions, frames = [], []
+        for point in islice(samples, _WINDOW):
+            if timer._wait_cancelled(0):
+                break
+            angles, row = encode(point)
+            positions.append(angles)
+            frames.append(row)
+        return positions, frames
+
+    admitted = count
+    if path is None:
+        positions, frames = window()
+        admitted = len(frames)
+    if profile is None and getattr(arm, "_point_target_profile", None) is not None:
+        speeds, ramps = arm._point_target_profile
+        profile = (arm._stream_target_state[0], speeds, ramps, ramps)
+    guard = getattr(arm, "_require_point_mode", arm._require_joints_ready)
+
+    def check_state():
+        _check_enable()
+        guard()
+
+    receipt = None
+    try:
+        with timer._lock:
+            if timer._wait_cancelled(0):
+                return
+            _check_enable()
+            timer._require_admission()
+            guard()
+            if before_first_target is not None:
+                before_first_target()
+                if timer._wait_cancelled(0):
+                    return
+                timer._require_admission()
+                check_state()
+            if path is not None:
+                receipt = cycle.submit_path(
+                    path, arm._motors, WAYPOINT_INTERVAL, profile or [], timer._event
+                )
+                if receipt is None:
+                    return
+            else:
+                receipt = cycle.submit_stream(
+                    frames,
+                    WAYPOINT_INTERVAL,
+                    positions,
+                    profile or [],
+                    total=count,
+                )
+                # A custom sampler publishes more windows through Python.
+                timer._event.track_stream(cycle.dispatcher._device, id(receipt))
+            if profile is None and hasattr(arm, "_reset_stream_target"):
+                # P7 must seed the next external target from measured angles.
+                arm._reset_stream_target()
+
+        # Only a custom sampler requires window refill. The native cycle
+        # observes drive faults at RX and cancels before any subsequent claim.
+        while admitted < count and not receipt.done():
+            if timer._wait_cancelled(WAYPOINT_INTERVAL):
+                return
+            check_state()
+            completed = receipt.sent_frames // len(arm._motors)
+            if admitted - completed <= _WINDOW:
+                positions, frames = window()
+                if timer._wait_cancelled(0):
+                    return
+                if not frames:
+                    raise StateError("Trajectory ended before its last waypoint")
+                cycle.extend_stream(
+                    receipt,
+                    admitted,
+                    frames,
+                    positions,
+                    admitted + len(frames) == count,
+                )
+                admitted += len(frames)
+        if not timer._wait_receipt(receipt, check_state):
+            return
+        try:
+            result = receipt.result()
+        except Exception as error:
+            raise CANError(f"Position target delivery failed: {error}") from error
+        if result.outcome is not SendOutcome.DISPATCHED:
+            raise CANError(f"Position target was not dispatched: {result.outcome}")
+    finally:
+        if receipt is not None:
+            timer._event.clear_stream(id(receipt))
+            if not receipt.done():
+                # Also drain on failure, including after submission but before
+                # the supervisor started waiting.
+                cycle.cancel_stream(receipt)
+    if settle:
+        timer._wait_cancelled(max(WAYPOINT_INTERVAL, cycle.last_rest_s))
 
 
 def stream_positions(
@@ -136,6 +384,21 @@ def stream_positions(
     timer = arm._motion_timer
     if wait_for_delivery and not wait_target_delivery(arm):
         return
+    dispatcher = getattr(arm, "_can_dispatcher", None)
+    if isinstance(dispatcher, TargetQueueMixin):
+        cycle = getattr(dispatcher, "_arm_cycle", None)
+        if cycle is not None and isinstance(
+            waypoints, (_JointSamples, list, tuple, native.linear_samples)
+        ):
+            return _native_positions(
+                arm,
+                cycle,
+                waypoints,
+                check_limits=check_limits,
+                settle=settle,
+                profile=joint_profile,
+                before_first_target=before_first_target,
+            )
     if joint_profile is not None:
         position, speeds, accelerations, decelerations = joint_profile
         position = list(position)
@@ -232,19 +495,19 @@ def stream_targets(
         min_acceleration=min_acceleration,
         independent_deceleration=independent_deceleration,
     )
-    changed_velocity = changed_acceleration = False
+    change = native.profile_change()
     original_error = None
     try:
         with timer._lock:
             if timer._wait_cancelled(0):
                 return
-            # Set the flag first: a per-joint configuration can fail partway.
-            changed_velocity = True
-            arm.set_velocities(max_velocities)
+            change.apply(
+                lambda: arm.set_velocities(max_velocities),
+                lambda: arm.set_accelerations(max_accelerations),
+                timer._planner_cancel(),
+            )
             if timer._wait_cancelled(0):
                 return
-            changed_acceleration = True
-            arm.set_accelerations(max_accelerations)
             if joint_profile is not None:
                 start, speeds, ramps = joint_profile
                 arm._point_target_profile = (speeds, ramps)
@@ -264,20 +527,20 @@ def stream_targets(
         with timer._lock:
             if joint_profile is not None:
                 arm._point_target_profile = None
-            restores = [
-                (changed_velocity, arm.set_velocities, velocities),
-                (changed_acceleration, arm.set_accelerations, accelerations),
-            ]
-            if decelerations is not None:
-                restores.append(
-                    (changed_acceleration, arm.set_decelerations, decelerations)
-                )
-            for changed, restore, values in restores:
-                if changed:
-                    try:
-                        restore(values)
-                    except BaseException as error:
-                        errors.append(error)
-                        logger.error("Failed to restore motion parameters: %s", error)
+
+            def restore(write, values):
+                try:
+                    write(values)
+                except BaseException as error:
+                    errors.append(error)
+                    logger.error("Failed to restore motion parameters: %s", error)
+
+            change.restore(
+                lambda: restore(arm.set_velocities, velocities),
+                lambda: restore(arm.set_accelerations, accelerations),
+                (lambda: restore(arm.set_decelerations, decelerations))
+                if decelerations is not None
+                else None,
+            )
         if errors and original_error is None:
             raise errors[0]

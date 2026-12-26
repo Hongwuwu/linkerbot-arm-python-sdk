@@ -210,3 +210,96 @@ def kinetix_module(monkeypatch):
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def native_cycle_timer():
+    """Keep the Windows timer tick below the native 5–10 ms virtual CAN rounds."""
+    if sys.platform != "win32":
+        yield
+        return
+
+    import ctypes
+
+    winmm = ctypes.WinDLL("winmm.dll")
+    if winmm.timeBeginPeriod(1) != 0:
+        pytest.fail("Could not request a 1 ms Windows timer for virtual CAN")
+    try:
+        yield
+    finally:
+        if winmm.timeEndPeriod(1) != 0:
+            pytest.fail("Could not release the virtual CAN timer request")
+
+
+@pytest.fixture
+def virtual_drivers(monkeypatch):
+    """Expose only the simulated device, keeping native TX, routing and RX intact."""
+    from linkerbot_transport import native
+
+    drivers = {}
+    create = native._VirtualDriver
+
+    def capture(key):
+        driver = create(key)
+        drivers[key.interface_name] = driver
+        return driver
+
+    monkeypatch.setattr(native, "_VirtualDriver", capture)
+    return drivers
+
+
+@pytest.fixture
+def fatal_send(monkeypatch):
+    """Bring the real native endpoint to its last tolerated write error."""
+    import can
+    from linkerbot_transport import TransportError
+
+    def prepare(adapter, backend, target=None, *, native_operation=None):
+        if adapter is backend:
+            adapter.MAX_CONSECUTIVE_ERRORS = 1
+            backend._max_consecutive_errors = 1
+            return
+
+        submit = adapter._tx.submit_fifo_batch
+
+        def reject(*args, **kwargs):
+            raise can.CanOperationError("priming send failure")
+
+        def prime_errors(message):
+            with monkeypatch.context() as patch:
+                patch.setattr(backend._bus, "send", reject)
+                for _ in range(adapter.MAX_CONSECUTIVE_ERRORS - 1):
+                    receipt = submit((message,), endpoint_id="arm")
+                    with pytest.raises(TransportError, match="priming send failure"):
+                        receipt.result(timeout=1)
+
+        if native_operation is not None:
+            # Native operations bypass the Python FIFO adapter. Prime after
+            # the preceding successful reads, then exercise the real send.
+            operation = getattr(adapter, native_operation)
+            arbitration_id, data = target
+            message = can.Message(
+                arbitration_id=arbitration_id, data=data, is_extended_id=False
+            )
+
+            def prime_native(*args, **kwargs):
+                monkeypatch.setattr(adapter, native_operation, operation)
+                prime_errors(message)
+                return operation(*args, **kwargs)
+
+            monkeypatch.setattr(adapter, native_operation, prime_native)
+            return
+
+        def prime(messages, **kwargs):
+            message = messages[0]
+            if target is None or target == (
+                message.arbitration_id,
+                bytes(message.data),
+            ):
+                monkeypatch.setattr(adapter._tx, "submit_fifo_batch", submit)
+                prime_errors(message)
+            return submit(messages, **kwargs)
+
+        monkeypatch.setattr(adapter._tx, "submit_fifo_batch", prime)
+
+    return prepare

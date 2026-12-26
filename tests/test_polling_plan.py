@@ -5,14 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from linkerbot_arm import A7, H75, P7, A7lite, PollingPlan, ValidationError
+from linkerbot_arm import A7, H75, P7, PollingPlan, ValidationError
 from linkerbot_arm._transport import feedback_slots
 from linkerbot_arm.arm.a7.motor import A7Motor
 from linkerbot_arm.arm.common import ControlMode
+from linkerbot_arm.arm.h75.consts import BRAKE_JOINT_INDICES
 from linkerbot_arm.arm.h75.motor import H75Motor
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 from linkerbot_arm.motion_timer import MotionTimer
-from tests.test_lite_polling import ReportingDispatcher
 from tests.test_motion_batches import QueuedDispatcher, make_arm
 
 
@@ -37,10 +37,11 @@ def arm_factory(monkeypatch):
     monkeypatch.setattr(H75Motor, "_read_register", lambda *args: bytes(7))
 
     def create(cls):
-        bus = ReportingDispatcher() if cls is A7lite else QueuedDispatcher(capacity=64)
+        bus = QueuedDispatcher(capacity=64)
         bus._arm_periodic_scheduler = scheduler = ManualScheduler()
         if cls is H75:
             arm = H75.__new__(H75)
+            arm._brake_count = len(BRAKE_JOINT_INDICES)
             arm._can_dispatcher = bus
             arm._motors = [H75Motor(mid, bus) for mid in range(51, 58)]
             arm._motion_timer = MotionTimer()
@@ -122,20 +123,7 @@ def test_h75_reuses_current_only_when_joint_stream_covers_it(
     assert commands(bus, tasks) == [bytes([opcode]) for opcode in opcodes]
 
 
-def test_lite_uses_same_type2_stream_for_temperature(arm_factory):
-    arm, bus, scheduler = arm_factory(A7lite)
-    arm.start_polling(PollingPlan(joint_state_hz=400, temperature_hz=1))
-    assert [t.interval_s for t in scheduler.tasks[arm]] == [0.0025] * 7
-    assert arm.get_temperatures() == [30.0] * 7
-
-    arm.start_polling(PollingPlan(temperature_hz=1))
-    assert bus._feedback_slots is None  # no 1-second slot for position writes
-    assert [t.interval_s for t in scheduler.tasks[arm]] == [1.0]
-    arm.start_polling(PollingPlan())
-    assert not scheduler.tasks
-
-
-@pytest.mark.parametrize("cls", [A7, P7, H75, A7lite])
+@pytest.mark.parametrize("cls", [A7, P7, H75])
 @pytest.mark.parametrize("feedback_hz", [400, 500])
 def test_sdk_control_and_query_frames_match_slot_budget(
     arm_factory, monkeypatch, cls, feedback_hz
@@ -145,9 +133,6 @@ def test_sdk_control_and_query_frames_match_slot_budget(
         feedback_slots, "time", SimpleNamespace(monotonic=lambda: clock.now)
     )
     arm, bus, scheduler = arm_factory(cls)
-    if cls is A7lite:
-        arm._control_modes = [ControlMode.PP] * 7
-        bus.enabled = True
     arm.start_polling(PollingPlan(joint_state_hz=feedback_hz))
     slots = bus._feedback_slots
     for motor in arm._motors:
@@ -156,8 +141,6 @@ def test_sdk_control_and_query_frames_match_slot_budget(
         # This test budgets commands after the drive and brake transitions.
         for motor in arm._motors[:2]:
             motor._brake_release_revision = motor._disabled_revision
-    if cls is A7lite:
-        bus.control_replies = {motor._id for motor in arm._motors}
     positions = [bytes(m._prepare_angle(0.1).message.data) for m in arm._motors]
     rounds = feedback_hz // 100
     epoch = slots.epoch
@@ -178,8 +161,7 @@ def test_sdk_control_and_query_frames_match_slot_budget(
         ):
             clock.now = due + 1e-9
             receipt = task.begin(lambda: None, due)
-            if cls is not A7lite:
-                bus._tx.drain()
+            bus._tx.drain()
             if receipt is not None:
                 receipt.result(timeout=1)
             if cls is P7:
@@ -192,31 +174,23 @@ def test_sdk_control_and_query_frames_match_slot_budget(
         frames = bus.sent[before:]
         assert len(frames) == 7 * (rounds + (cls is H75))
         for i, motor in enumerate(arm._motors):
-            if cls is A7lite:
-                types = [
-                    msg.arbitration_id >> 24
-                    for msg in frames
-                    if msg.arbitration_id & 255 == motor._id
-                ]
-                assert sorted(types) == [18] + [24] * (rounds - 1)
-            else:
-                data = [
-                    bytes(msg.data) for msg in frames if msg.arbitration_id == motor._id
-                ]
-                query = (
-                    b"\x94"
-                    if cls is H75
-                    else b"\xff" * 7 + b"\xfa"
-                    if cls is P7 and i >= 5
-                    else b"\x08\0\0\0\0"
-                )
-                assert len(data) == rounds + (cls is H75)
-                assert data.count(query) == rounds - (cls is not H75)
-                assert sum(frame != query for frame in data) == 1
-                assert positions[i] in data
+            data = [
+                bytes(msg.data) for msg in frames if msg.arbitration_id == motor._id
+            ]
+            query = (
+                b"\x94"
+                if cls is H75
+                else b"\xff" * 7 + b"\xfa"
+                if cls is P7 and i >= 5
+                else b"\x08\0\0\0\0"
+            )
+            assert len(data) == rounds + (cls is H75)
+            assert data.count(query) == rounds - (cls is not H75)
+            assert sum(frame != query for frame in data) == 1
+            assert positions[i] in data
 
 
-@pytest.mark.parametrize("cls", [A7, P7, A7lite])
+@pytest.mark.parametrize("cls", [A7, P7])
 def test_unsupported_current_keeps_running_plan(arm_factory, cls):
     arm, _, scheduler = arm_factory(cls)
     arm.start_polling(PollingPlan(joint_state_hz=400))
@@ -226,13 +200,33 @@ def test_unsupported_current_keeps_running_plan(arm_factory, cls):
     assert scheduler.tasks == active
 
 
+@pytest.mark.parametrize(
+    "cls, plan, message",
+    [
+        (A7, PollingPlan(501), "A7: joint_state_hz must not exceed 500 Hz"),
+        (P7, PollingPlan(501, 501), "P7 SDK does not support polling measured current"),
+        (H75, PollingPlan(current_hz=501), "H75: current_hz must not exceed 500 Hz"),
+    ],
+)
+def test_native_plan_rejection_preserves_diagnostics_and_active_work(
+    arm_factory, cls, plan, message
+):
+    arm, bus, scheduler = arm_factory(cls)
+    arm.start_polling(PollingPlan(joint_state_hz=300))
+    active, slots = dict(scheduler.tasks), bus._feedback_slots
+    with pytest.raises(ValidationError, match=message):
+        arm.start_polling(plan)
+    assert scheduler.tasks == active
+    assert bus._feedback_slots is slots
+
+
 @pytest.mark.parametrize("bad", [True, -1, float("nan"), float("inf"), 5e-324, "400"])
 def test_polling_plan_rejects_invalid_rates(bad):
     with pytest.raises(ValidationError, match="joint_state_hz"):
         PollingPlan(joint_state_hz=bad)
 
 
-@pytest.mark.parametrize("cls", [A7, P7, H75, A7lite])
+@pytest.mark.parametrize("cls", [A7, P7, H75])
 def test_only_explicit_plans_are_accepted_without_replacing_active_work(
     arm_factory, cls
 ):

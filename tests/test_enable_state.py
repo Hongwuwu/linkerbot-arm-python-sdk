@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import can
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7,
@@ -147,13 +148,14 @@ def device(request):
     arm._control_mode = ControlMode.PP
     arm._control_modes = None
     if cls is H75:
+        arm._brake_count = 2
         arm._verified_control_modes = [None] * 7
     arm._kx = SimpleNamespace(get_joint_limits=lambda: [(-2, 2)] * 7)
     types = [H75Motor if cls is H75 else A7liteMotor if cls is A7lite else A7Motor] * 7
     if cls is P7:
         types[5:] = [MotorV2] * 2
     arm._motors = [kind(mid, bus) for kind, mid in zip(types, range(61, 68))]
-    stamp = time.monotonic()
+    stamp = monotonic()
     for motor in arm._motors:
         motor._enabled = False
         motor._angle = motor._control_angle = AngleState(angle=0, timestamp=time.time())
@@ -258,7 +260,7 @@ def test_stale_samples_keep_receive_time_and_are_not_current(device):
     arm, bus = device
     arm.get_enable_state(timeout=0.01)
     for motor in arm._motors:
-        motor._enable_feedback = JointEnableState(motor._id, True, time.monotonic() - 2)
+        motor._enable_feedback = JointEnableState(motor._id, True, monotonic() - 2)
     before = len(bus.sent)
     first = arm.get_enable_state(refresh=False)
     second = arm.get_enable_state(refresh=False)
@@ -467,8 +469,8 @@ def test_h75_brake_release_orders_disabled_replies_in_one_clock_tick(
 
     arm, bus = device
     motor = arm._motors[0]
-    tick = time.monotonic()
-    monkeypatch.setattr(h75_motor, "time", SimpleNamespace(monotonic=lambda: tick))
+    tick = monotonic()
+    monkeypatch.setattr(h75_motor, "monotonic", lambda: tick)
     send = bus.send
 
     def send_with_disabled_reply(message):
@@ -520,7 +522,7 @@ def test_buffered_old_reply_cannot_satisfy_fresh_query(device, monkeypatch):
 
     arm, bus = device
     reply = bus.reply
-    old_received = time.monotonic() - 1
+    old_received = monotonic() - 1
 
     def delayed(mid, payload, *, extended=False):
         with reception_time(old_received):
@@ -751,8 +753,8 @@ def test_enabled_axis_with_missing_mode_is_not_assumed_ready(device, monkeypatch
     assert arm.is_software_stopped()
 
 
-@pytest.mark.parametrize("device", [A7lite, H75], indirect=True, ids=["A7lite", "H75"])
-def test_explicit_mode_switch_reports_missing_readback(device, monkeypatch):
+@pytest.mark.parametrize("device", [H75], indirect=True, ids=["H75"])
+def test_h75_explicit_mode_switch_reports_missing_readback(device, monkeypatch):
     arm, bus = device
     motor = arm._motors[2]
     set_mode = motor.set_control_mode
@@ -762,18 +764,36 @@ def test_explicit_mode_switch_reports_missing_readback(device, monkeypatch):
         bus.missing_mode.add(motor._id)
 
     monkeypatch.setattr(motor, "set_control_mode", write_then_drop_reply)
-    if isinstance(arm, H75):
-        read = motor._read_control_mode
-        monkeypatch.setattr(motor, "_read_control_mode", lambda: read(0.02))
+    read = motor._read_control_mode
+    monkeypatch.setattr(motor, "_read_control_mode", lambda: read(0.02))
     with pytest.raises(TimeoutError):
         arm.set_control_mode(ControlMode.CSP)
     assert arm._joint_mode(1) is ControlMode.CSP
     assert arm._joint_mode(2) is None
 
 
-def test_software_stop_interrupts_missing_reply_and_holds_possible_axis(
-    device, monkeypatch
-):
+@pytest.mark.parametrize("device", [A7lite], indirect=True, ids=["A7lite"])
+def test_rollback_confirmation_queries_all_axes_and_retries_only_missing_status(device):
+    arm, bus = device
+    arm._enable_rollback_pending = True
+    bus.missing.update((61, 62))
+    with pytest.raises(TimeoutError):
+        arm.disable()
+    assert arm._enable_rollback_pending
+    frames = [(m.arbitration_id >> 24, m.arbitration_id & 0xFF) for m in bus.sent]
+    assert frames == [
+        *((4, mid) for mid in range(61, 68)),
+        *((24, mid) for mid in range(61, 68)),
+        (24, 61),
+        (24, 62),
+    ]
+    bus.missing.clear()
+    arm.disable()
+    assert not arm._enable_rollback_pending
+
+
+@pytest.mark.parametrize("disable", [True, False])
+def test_stop_interrupts_missing_reply_during_enable(device, monkeypatch, disable):
     arm, bus = device
     bus.drop_enabled.add(63)
     waiting = threading.Event()
@@ -794,9 +814,16 @@ def test_software_stop_interrupts_missing_reply_and_holds_possible_axis(
     with ThreadPoolExecutor(max_workers=1) as threads:
         enabling = threads.submit(arm.enable)
         assert waiting.wait(2)
-        arm.emergency_stop()
+        if disable:
+            arm.disable()
+        else:
+            arm.emergency_stop()
         with pytest.raises(StateError, match="interrupted by software stop"):
             enabling.result(timeout=0.2)
+    if disable:
+        assert not arm.is_software_stopped()
+        assert not any(bus.enabled.values())
+        return
     assert arm.is_software_stopped()
     assert len(missing_queries) == 1
     assert bus.enabled[63] and any(
@@ -886,3 +913,57 @@ def test_stop_cancels_unstarted_enable_without_cancelling_other_work(
     finally:
         bus.release.set()
         bus._tx.close()
+
+
+def test_link_loss_mid_status_read_invalidates_earlier_axes(device, monkeypatch):
+    arm, bus = device
+    for motor in arm._motors:
+        bus.enabled[motor._id] = True
+        if isinstance(motor, A7liteMotor):
+            bus.lite_report(motor._id)
+    first = arm._motors[0]
+    read = first._query_enable_state
+
+    def read_then_disconnect(timeout):
+        sample = read(timeout)
+        assert sample.enabled is True
+        arm._bus_error = CANError("link went down")
+        return sample
+
+    monkeypatch.setattr(first, "_query_enable_state", read_then_disconnect)
+    state = arm.get_enable_state(timeout=0.1)
+    assert not state.connected
+    assert all(
+        not joint.motion_ready and joint.enabled is None for joint in state.joints
+    )
+
+
+@pytest.mark.parametrize("request_kind", ["enable", "initial", "probe"])
+def test_p7_rejects_feedback_received_before_tx_claim(monkeypatch, request_kind):
+    from linkerbot_arm._transport.reception import reception_time
+    from linkerbot_arm._transport.targets import TargetQueueMixin
+
+    class QueuedBus(TargetQueueMixin, DeviceBus):
+        pass
+
+    bus = QueuedBus()
+    motor = MotorV2(67, bus)
+    received = monotonic() + 1
+
+    def queued_send(message):
+        assert message.arbitration_id == 67
+        with reception_time(received):
+            motor._on_feedback_frame(bytes.fromhex("0080187ff7ff0013"))
+        return SimpleNamespace(claimed_at_s=received + 0.01)
+
+    monkeypatch.setattr(bus, "_send_checked", queued_send)
+    if request_kind == "initial":
+        with pytest.raises(TimeoutError, match="did not return feedback"):
+            motor.read_initial_state(timeout_s=0)
+        assert not motor.has_initial_data()
+    elif request_kind == "probe":
+        with pytest.raises(StateError, match="no complete FA feedback"):
+            motor._probe_state_query()
+    else:
+        with pytest.raises(TimeoutError, match="enable state FA read timed out"):
+            motor._query_enable_state(timeout_s=0)

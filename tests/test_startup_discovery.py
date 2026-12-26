@@ -2,6 +2,7 @@
 
 import struct
 import threading
+import time
 import uuid
 from collections import Counter
 from types import SimpleNamespace
@@ -11,12 +12,27 @@ import pytest
 
 from linkerbot_arm import A7, P7, A7lite
 from linkerbot_arm._transport.can import ManagedCANDispatcher
+from linkerbot_arm._transport.protocol import lifecycle
 from linkerbot_arm.arm.a7.motor import A7Motor
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
 from linkerbot_arm.arm.common import _discovery
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 from linkerbot_arm.comm.can import CANMessageDispatcher
 from linkerbot_arm.exceptions import StateError
+
+
+def probe_test_motors(
+    motors, *, clock=time.monotonic, budget=lifecycle.startup_timeout_s
+):
+    """Exercise standalone motor hooks and the shared native retry policy."""
+    started = clock()
+    pending = lifecycle.probe_motors(
+        len(motors),
+        started + budget,
+        clock,
+        lambda i, attempt, timeout: bool(motors[i].check_alive(timeout_s=timeout)),
+    )
+    _discovery.raise_missing_motors(motors, pending, clock() - started)
 
 
 @pytest.mark.parametrize("cls", [A7, A7lite, P7])
@@ -102,9 +118,9 @@ def test_probe_delayed_or_missing_joint_on_both_backends(cls, backend, scenario)
                     with pytest.raises(
                         StateError, match=f"Left arm joint {affected - 60} .*{affected}"
                     ):
-                        arm._check_motors()
+                        probe_test_motors(arm._motors)
                 else:
-                    arm._check_motors()
+                    probe_test_motors(arm._motors)
             finally:
                 stop.set()
                 worker.join(1)
@@ -120,11 +136,8 @@ def test_probe_delayed_or_missing_joint_on_both_backends(cls, backend, scenario)
 
 
 @pytest.mark.parametrize("side,first", [("left", 61), ("right", 51)])
-def test_all_offline_have_bounded_budget_and_joint_diagnostics(
-    monkeypatch, side, first
-):
+def test_all_offline_have_bounded_budget_and_joint_diagnostics(side, first):
     clock = [0.0]
-    monkeypatch.setattr(_discovery.time, "monotonic", lambda: clock[0])
     waits = []
 
     def offline(timeout_s):
@@ -136,7 +149,7 @@ def test_all_offline_have_bounded_budget_and_joint_diagnostics(
         SimpleNamespace(_id=mid, check_alive=offline) for mid in range(first, first + 7)
     ]
     with pytest.raises(StateError) as exc:
-        _discovery.check_motors(motors)
+        probe_test_motors(motors, clock=lambda: clock[0])
     assert clock[0] == pytest.approx(2.1)
     assert waits == [0.1] * 7 + [0.2] * 7
     assert "Expected 7 joints, 0 responded" in str(exc.value)
@@ -147,10 +160,8 @@ def test_all_offline_have_bounded_budget_and_joint_diagnostics(
         assert f"{first + i}=2" in str(exc.value)
 
 
-def test_deadline_clips_wait_and_stops_new_probes(monkeypatch):
+def test_deadline_clips_wait_and_stops_new_probes():
     clock = [0.0]
-    monkeypatch.setattr(_discovery.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(_discovery, "_TOTAL_TIMEOUT", 0.15)
     waits = []
 
     def offline(timeout_s):
@@ -159,8 +170,10 @@ def test_deadline_clips_wait_and_stops_new_probes(monkeypatch):
         return False
 
     with pytest.raises(StateError):
-        _discovery.check_motors(
-            [SimpleNamespace(_id=i, check_alive=offline) for i in range(7)]
+        probe_test_motors(
+            [SimpleNamespace(_id=i, check_alive=offline) for i in range(7)],
+            clock=lambda: clock[0],
+            budget=0.15,
         )
     assert waits == pytest.approx([0.1, 0.05])
 
@@ -174,6 +187,6 @@ def test_transport_failure_is_not_retried():
         raise original
 
     with pytest.raises(RuntimeError) as exc:
-        _discovery.check_motors([SimpleNamespace(_id=61, check_alive=fault)])
+        probe_test_motors([SimpleNamespace(_id=61, check_alive=fault)])
     assert exc.value is original
     assert calls == [0.1]

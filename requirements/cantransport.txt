@@ -1,2 +1,2 @@
-# Compatibility entry point; both backends now use the same source prerequisite.
+# Compatibility entry point for older installation scripts.
 -r transport.txt

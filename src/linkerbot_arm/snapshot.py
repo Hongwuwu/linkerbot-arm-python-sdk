@@ -6,7 +6,8 @@ import math
 import threading
 from dataclasses import dataclass
 from itertools import count
-from time import monotonic
+
+from linkerbot_transport._native_tx import monotonic
 
 from .exceptions import ValidationError
 
@@ -46,7 +47,19 @@ class _SnapshotStore:
     def __init__(self, arm):
         self.changed = threading.Condition()
         self.current = ArmSnapshot(0, next(_generations))
+        self.native = getattr(arm, "_native_feedback", None)
         self.third = arm._snapshot_third_field
+        if self.native is None:
+            self.native = getattr(arm._motors[0], "_standard_state", None)
+        if self.native is not None:
+            # Match the lazy seed of the Python collector. The native cache
+            # groups fresh joints and copies values only on a full revision.
+            with self.changed:
+                for motor in arm._motors:
+                    motor._snapshot_received = self._collect_native
+                self.native.restart_snapshots()
+                self._collect_native()
+            return
         self.fields = ("angle", "velocity", self.third)
         self.stamp_fields = tuple(field + "_received_at" for field in self.fields)
         self.previous = [(-math.inf,) * 3] * _NUM_JOINTS
@@ -56,6 +69,25 @@ class _SnapshotStore:
             for index, motor in enumerate(arm._motors):
                 motor._snapshot_received = self._listener(index)
                 self._collect(index, motor)
+
+    def _collect_native(self, motor=None):
+        with self.changed:
+            if not self.current.connected:
+                return
+            sample = self.native.snapshot(self.current.snapshot_sequence)
+            if sample is None:
+                return
+            sequence, received, angles, speeds, efforts = sample
+            self.current = ArmSnapshot(
+                sequence,
+                self.current.connection_generation,
+                received,
+                angles,
+                speeds,
+                torques=efforts if self.third == "torque" else None,
+                currents=efforts if self.third == "current" else None,
+            )
+            self.changed.notify_all()
 
     def _listener(self, index):
         def received(motor):

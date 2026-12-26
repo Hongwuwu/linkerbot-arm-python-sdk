@@ -1,12 +1,13 @@
 """Delayed callbacks and queued frames must retain original reception time."""
 
 import threading
-import time
 from unittest.mock import Mock
 
 import pytest
+from linkerbot_transport import _native, _native_tx
+from linkerbot_transport._native_tx import monotonic
 
-from linkerbot_arm import ArmFeedback
+from linkerbot_arm import ArmFeedback, ArmSnapshot, JointEnableState
 from linkerbot_arm._transport.reception import feedback_received_at, reception_time
 from linkerbot_arm.arm.a7.motor import A7Motor, SensorType
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
@@ -95,19 +96,24 @@ def test_managed_queue_retains_route_receive_time(managed_connection, kind, mode
         # Block RX on an earlier frame, then queue measurements behind it.
         backend.emit(expected[0])
         assert entered.wait(1)
-        adapter._transport._receive_router._monotonic = lambda: 50.0
+        earliest = monotonic()
         for message in expected:
             backend.emit(message)
-        assert adapter._route.get_health().queue_depth == len(expected)
+        test_managed_can.wait_until(
+            lambda: adapter._route.get_health().queue_depth == len(expected)
+        )
+        latest = monotonic()
+        assert not release.wait(0.02)
         release.set()
         assert done.wait(1)
         sample = motor._feedback
-        assert (
+        received = (
             sample.angle_received_at,
             sample.velocity_received_at,
             sample.torque_received_at,
-        ) == (50.0, 50.0, 50.0)
-        assert not ArmFeedback((sample,), True).is_fresh(0.5, now=50.6)
+        )
+        assert all(earliest - 1e-4 <= t <= latest + 1e-4 for t in received)
+        assert not ArmFeedback((sample,), True).is_fresh(0.01)
     finally:
         release.set()
 
@@ -115,7 +121,7 @@ def test_managed_queue_retains_route_receive_time(managed_connection, kind, mode
 @pytest.mark.parametrize("kind", [A7Motor, A7liteMotor, MotorV2])
 def test_reception_scope_is_nested_and_restored_after_failure(kind, monkeypatch):
     motor = kind(61, Mock())
-    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr("linkerbot_arm._transport.reception.monotonic", lambda: 100.0)
     with reception_time(10.0):
         with pytest.raises(RuntimeError):
             with reception_time(20.0):
@@ -126,3 +132,38 @@ def test_reception_scope_is_nested_and_restored_after_failure(kind, monkeypatch)
         assert motor._feedback.angle_received_at == 10.0
     motor._on_message(frames(kind, 61)[0])
     assert motor._feedback.angle_received_at == 100.0
+
+
+def test_enable_and_feedback_are_ordered_within_a_coarse_host_tick(monkeypatch):
+    # The command and both replies occur in one Windows GetTickCount64 tick.
+    # Only the reply after the command is valid, even when dequeued together.
+    motor = A7liteMotor(61, Mock())
+    clock = [10.004]
+    monkeypatch.setattr(_native_tx, "_COARSE_CLOCK", True)
+    monkeypatch.setattr(_native_tx, "_OFFSET", 90.0)
+    monkeypatch.setattr(_native, "now", lambda: clock[0])
+
+    with motor._enable_command(True):
+        pass
+    motor._publish_enable_feedback(JointEnableState(61, True, 100.003))
+    assert motor._enable_feedback is None
+
+    clock[0] = 10.007
+    state = JointEnableState(61, True, 100.006)
+    motor._publish_enable_feedback(state)
+    assert motor._enable_feedback is state
+    assert state.motion_ready
+    assert not JointEnableState(61, True, 100.008).is_fresh()
+    with reception_time(state.received_at):
+        motor._on_message(frame(A7liteMotor, 61))
+    feedback = ArmFeedback((motor._feedback,), True)
+    snapshot = ArmSnapshot(1, 1, captured_at=state.received_at)
+    assert feedback.is_fresh(0.002)
+    assert snapshot.is_fresh(0.002)
+    assert not feedback.is_fresh(0.002, now=100.005)
+    assert not snapshot.is_fresh(0.002, now=100.005)
+
+    clock[0] = 10.009
+    assert not state.is_fresh(0.002)
+    assert not feedback.is_fresh(0.002)
+    assert not snapshot.is_fresh(0.002)

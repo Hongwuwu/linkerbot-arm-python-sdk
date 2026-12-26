@@ -231,7 +231,7 @@ def test_h75_fk_and_jacobian_match_calibrated_dual_cad(
         np.testing.assert_allclose(numerical, expected_jacobian, atol=2e-9)
 
 
-@pytest.mark.parametrize("model", ["h75", "a7_lite", "p7"])
+@pytest.mark.parametrize("model", ["a7", "a7_lite", "p7", "h75"])
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("world_frame", ["urdf", "maestro"])
 def test_builtin_fk_matches_xml_and_ik_reaches_a_perturbed_target(
@@ -241,6 +241,7 @@ def test_builtin_fk_matches_xml_and_ik_reaches_a_perturbed_target(
 
     solver = ArmKinetix.from_builtin(model, side, world_frame=world_frame)
     assert solver._model.nq == solver._model.nv == 7
+    assert solver._native_kinematics is not None
     chain = serial_chain(ET.parse(builtin_path(model, side)).getroot())
     lower, upper = np.asarray(solver.get_joint_limits()).T
     rng = np.random.default_rng(714)
@@ -260,8 +261,10 @@ def test_builtin_fk_matches_xml_and_ik_reaches_a_perturbed_target(
             expected = expected @ fixed
             if joint.get("type") == "revolute":
                 moving = np.eye(4)
+                axis = vector(joint.find("axis"), "xyz")
+                # Normalize the URDF axis direction before forming the rotation.
                 moving[:3, :3] = Rotation.from_rotvec(
-                    vector(joint.find("axis"), "xyz") * goal[index]
+                    axis / np.linalg.norm(axis) * goal[index]
                 ).as_matrix()
                 expected = expected @ moving
                 index += 1

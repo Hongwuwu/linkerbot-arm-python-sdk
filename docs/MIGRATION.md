@@ -35,7 +35,7 @@ arm.start_polling(PollingPlan(joint_state_hz=300, temperature_hz=1))
 
 ## 安装
 
-按照[安装指南](INSTALLATION.md)在独立环境安装 SDK 和当前 transport 源码。
+按照[安装指南](INSTALLATION.md)在独立环境安装 SDK 和配套 Transport。
 确认应用加载当前命名空间：
 
 ```bash

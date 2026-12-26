@@ -3,6 +3,7 @@
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import can
@@ -19,7 +20,7 @@ from tests.test_motion_batches import QueuedDispatcher
 
 
 @pytest.fixture(params=["dispatcher", "cantransport"])
-def connected(request, arm, monkeypatch):
+def connected(request, arm, monkeypatch, virtual_drivers, native_cycle_timer):
     configure(arm, enable=False)
     name = "h75-lifecycle-" + uuid.uuid4().hex
     peer = can.Bus(interface="virtual", channel=name)
@@ -33,9 +34,7 @@ def connected(request, arm, monkeypatch):
         if request.param == "dispatcher"
         else ManagedCANDispatcher(name, "virtual", "h75", "left", fault)
     )
-    dispatcher = (
-        adapter if request.param == "dispatcher" else adapter._transport._dispatcher
-    )
+    dispatcher = adapter if request.param == "dispatcher" else virtual_drivers[name]
     seen, enabled, modes = [], {}, {}
     state = SimpleNamespace(
         fail=None,
@@ -138,7 +137,12 @@ def test_enable_readback_precedes_every_brake_release(connected):
             enable < seen.index((mid, b"\x2b"), enable) < seen.index((mid, b"\xf4\x01"))
         )
     assert all(m.enabled for m in arm._motors)
+    seen.clear()
     arm.disable()
+    # Readback from a silent drive must never postpone other stop requests.
+    stopped = [i for i, (_, d) in enumerate(seen) if d == b"\x2a\x00"]
+    assert len(stopped) == 7
+    assert max(stopped) < next(i for i, (_, d) in enumerate(seen) if d == b"\x2b")
     assert all(not m.enabled for m in arm._motors)
 
 
@@ -155,11 +159,12 @@ def test_enable_send_failure_never_releases_brakes(connected):
     assert all(not m.enabled for m in arm._motors)
 
 
-def test_fatal_tx_callback_does_not_block_checked_send_on_motion_lock(connected):
+def test_fatal_tx_callback_does_not_block_checked_send_on_motion_lock(
+    connected, fatal_send
+):
     arm, adapter, dispatcher, state, _ = connected
     state.fail = (61, b"\x2a\x01")
-    adapter.MAX_CONSECUTIVE_ERRORS = 1
-    dispatcher._max_consecutive_errors = 1
+    fatal_send(adapter, dispatcher, state.fail, native_operation="_write_drive_enable")
     started = time.monotonic()
     with pytest.raises(_EnableRollbackUnconfirmed, match="joint 1 brake") as failure:
         arm.enable()
@@ -253,12 +258,21 @@ def test_enabled_drives_without_brake_command_cannot_admit_motion(connected, mod
             operation()
     assert not any(payload[:1] in (b"\x0a", b"\xf4") for _, payload in seen)
 
+    # This fixture does not run periodic polling. Supply a new stationary
+    # sample before each check so setup time cannot mask the brake interlock.
+    def refresh_feedback():
+        for motor in arm._motors:
+            motor._update_combined_feedback(b"\x94" + bytes(7))
+
+    refresh_feedback()
     arm.emergency_stop()
+    refresh_feedback()
     with pytest.raises(StateError, match="brake release"):
         arm.resume()
     assert arm.is_software_stopped()
     arm.enable()
     assert arm.is_software_stopped()
+    refresh_feedback()
     arm.resume()
     assert not arm.is_software_stopped()
 
@@ -343,3 +357,34 @@ def test_failed_brake_delivery_preserves_enable_on_that_joint(connected):
     assert (61, b"\x2a\x00") not in seen
     assert arm._motors[0].enabled
     assert all(not m.enabled for m in arm._motors[1:])
+
+
+def test_partial_brake_recovery_relocks_only_the_newly_released_brake(connected):
+    arm, _, _, state, seen = connected
+    state.enabled.update(dict.fromkeys(range(61, 68), 1))
+    state.fail = (62, b"\xf4\x01")
+    with pytest.raises(CANError):
+        arm.enable()
+    assert arm.get_enable_state().state == "enabled"
+    assert [(mid, frame) for mid, frame in seen if frame[0] in (0x2A, 0xF4)] == [
+        (61, b"\xf4\x01"),
+        (61, b"\xf4\x00"),
+    ]
+    assert not arm._motors[0]._brake_release_sent
+
+
+def test_disable_queries_all_axes_before_waiting_for_a_silent_drive(connected):
+    arm, _, _, state, seen = connected
+    state.missing = 61
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        disabling = threads.submit(arm.disable)
+        deadline = time.monotonic() + 0.5
+        while (67, b"\x2b") not in seen and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert (67, b"\x2b") in seen
+        assert not disabling.done()
+        with pytest.raises(TimeoutError):
+            disabling.result(timeout=1.5)
+    assert all(not m.enabled for m in arm._motors[1:])
+    state.missing = None
+    arm.disable()

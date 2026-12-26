@@ -108,7 +108,7 @@ def test_enable_error_or_interrupt_requires_explicit_recovery(
     def fail(data):
         raise error
 
-    monkeypatch.setattr(motor, "_send_control", fail)
+    monkeypatch.setattr(motor, "_write_enable", fail)
     with pytest.raises(type(error)):
         motor.enable()
     accepted = adapter._tx.get_health().accepted
@@ -133,12 +133,12 @@ def test_lifecycle_cache_follows_serialized_physical_order(
     gate = motor._lifecycle_lock = ContendedLock(motor._lifecycle_lock)
     first_sent, resume = threading.Event(), threading.Event()
     physical, errors = [], []
-    original = adapter._send_checked
+    original = motor._write_enable
     first_frame = lifecycle_frame(kind, first)
 
-    def delayed_completion(message):
-        original(message)
-        if bytes(message.data) == first_frame:
+    def delayed_completion(enabled):
+        original(enabled)
+        if enabled == (first == "enable"):
             first_sent.set()
             assert resume.wait(2)
 
@@ -151,7 +151,7 @@ def test_lifecycle_cache_follows_serialized_physical_order(
         except BaseException as error:
             errors.append(error)
 
-    monkeypatch.setattr(adapter, "_send_checked", delayed_completion)
+    monkeypatch.setattr(motor, "_write_enable", delayed_completion)
     monkeypatch.setattr(backend._bus, "send", physical_send)
     owner = threading.Thread(target=run, args=(first,))
     follower = threading.Thread(target=run, args=(second,))
@@ -178,7 +178,7 @@ def test_lifecycle_cache_follows_serialized_physical_order(
 
 @pytest.mark.parametrize("kind,arm_kind", [(A7Motor, A7), (MotorV2, P7)])
 def test_fatal_send_releases_lifecycle_lock_before_arm_fault_callback(
-    connection, monkeypatch, kind, arm_kind
+    connection, monkeypatch, kind, arm_kind, fatal_send
 ):
     adapter, backend, _ = connection(kind)
     motor = kind(67 if kind is MotorV2 else 61, adapter)
@@ -188,8 +188,7 @@ def test_fatal_send_releases_lifecycle_lock_before_arm_fault_callback(
     arm._motors = [motor]
     gate = motor._lifecycle_lock = ContendedLock(motor._lifecycle_lock)
     adapter._on_bus_error = lambda error: arm._motion_timer.cancel()
-    adapter.MAX_CONSECUTIVE_ERRORS = 1
-    backend._max_consecutive_errors = 1
+    fatal_send(adapter, backend)
     entered, release = threading.Event(), threading.Event()
     errors = []
 

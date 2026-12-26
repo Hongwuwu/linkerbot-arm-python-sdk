@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import logging
 import os
-import struct
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from linkerbot_arm._transport.protocol import native as _wire
+from linkerbot_arm.arm.common import _lifecycle as life
 from linkerbot_arm.arm.common._diagnostics import describe_motor
 from linkerbot_arm.exceptions import StateError, TimeoutError
 
@@ -33,21 +34,9 @@ logger = logging.getLogger(__name__)
 ENV_FLAG = "LINKERBOT_P7_V2_CURRENT_LOOP_PATCH"
 
 # Flash indices → target little-endian Float32 (P7 V2 current-loop gains).
-_FLASH_ID_KP = 0x0C  # Id Controller Kp
-_FLASH_ID_KI = 0x0D  # Id Controller Ki
-_FLASH_IQ_KP = 0x0E  # Iq Controller Kp
-_FLASH_IQ_KI = 0x0F  # Iq Controller Ki
-
-_TARGET_VALUES: dict[int, float] = {
-    _FLASH_ID_KP: 0.3,
-    _FLASH_ID_KI: 0.01,
-    _FLASH_IQ_KP: 0.3,
-    _FLASH_IQ_KI: 0.01,
-}
-
-_TARGET_BYTES: dict[int, bytes] = {
-    index: struct.pack("<f", value) for index, value in _TARGET_VALUES.items()
-}
+_FLASH_ID_KP, _FLASH_ID_KI, _FLASH_IQ_KP, _FLASH_IQ_KI = range(
+    _wire.p7["current_loop_first"], _wire.p7["current_loop_last"] + 1
+)
 
 _PARAM_NAMES: dict[int, str] = {
     _FLASH_ID_KP: "Id Controller Kp",
@@ -93,38 +82,18 @@ def _read_param(motor: MotorV2, index: int, timeout_s: float) -> bytes:
 
 def _ensure_motor(motor: MotorV2, *, timeout_s: float) -> None:
     """Idempotently bring one V2 motor's current-loop Flash to target values."""
-    observed: dict[int, bytes] = {}
-    for index in _TARGET_BYTES:
-        observed[index] = _read_param(motor, index, timeout_s)
 
-    if all(observed[index] == payload for index, payload in _TARGET_BYTES.items()):
+    def read(index):
+        return _read_param(motor, index, timeout_s)
+
+    def rest():
         logger.info(
-            "Motor %d current-loop Flash already at patch targets; skip write",
+            "Motor %d current-loop Flash mismatch; writing patch targets and saving",
             motor._id,
         )
-        return
+        motor.disable()
 
-    mismatches = [
-        (
-            index,
-            struct.unpack("<f", observed[index])[0],
-            _TARGET_VALUES[index],
-        )
-        for index in _TARGET_BYTES
-        if observed[index] != _TARGET_BYTES[index]
-    ]
-    logger.info(
-        "Motor %d current-loop Flash mismatch %s; writing patch targets and saving",
-        motor._id,
-        ", ".join(
-            f"{_param_label(i)}={have:g}->{want:g}" for i, have, want in mismatches
-        ),
-    )
-
-    # P7 V2 requires Rest during Flash erase/write.
-    motor.disable()
-
-    for index, payload in _TARGET_BYTES.items():
+    def write(index, payload):
         try:
             motor._write_flash_param(index, payload)
         except Exception as exc:
@@ -133,21 +102,22 @@ def _ensure_motor(motor: MotorV2, *, timeout_s: float) -> None:
                 f"write failed for {_param_label(index)}: {exc}"
             ) from exc
 
-    try:
-        motor._save_params()
-    except Exception as exc:
-        raise StateError(
-            f"{describe_motor(motor._id)} current-loop patch: Flash save failed: {exc}"
-        ) from exc
-
-    for index, expected in _TARGET_BYTES.items():
-        got = _read_param(motor, index, timeout_s)
-        if got != expected:
+    def save():
+        try:
+            motor._save_params()
+        except Exception as exc:
             raise StateError(
-                f"{describe_motor(motor._id)} current-loop patch: "
-                f"readback mismatch for {_param_label(index)} "
-                f"(got {got.hex()}, expected {expected.hex()})"
-            )
+                f"{describe_motor(motor._id)} current-loop patch: Flash save failed: {exc}"
+            ) from exc
+
+    mismatch = life.native.configure_flash(True, read, rest, write, save)
+    if mismatch is not None:
+        index, got, expected = mismatch
+        raise StateError(
+            f"{describe_motor(motor._id)} current-loop patch: "
+            f"readback mismatch for {_param_label(index)} "
+            f"(got {got.hex()}, expected {expected.hex()})"
+        )
 
 
 def apply_v2_current_loop_patch(

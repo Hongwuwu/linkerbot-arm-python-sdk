@@ -13,6 +13,7 @@ from linkerbot_arm.arm.a7.motor import A7Motor
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
 from linkerbot_arm.arm.common import ControlMode
 from linkerbot_arm.arm.common.model import AngleState, VelocityState
+from linkerbot_arm.arm.h75.motor import H75Motor
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 from linkerbot_arm.comm.can import CANMessageDispatcher
 from linkerbot_arm.motion_timer import MotionTimer
@@ -20,42 +21,43 @@ from tests.test_motion_batches import QueuedDispatcher
 
 
 @pytest.fixture(params=["dispatcher", "cantransport"])
-def connection(request):
+def connection(request, virtual_drivers):
     adapters, peers = [], []
 
     def create(kind):
         channel = "checked-motor-" + uuid.uuid4().hex
         peer = can.Bus(interface="virtual", channel=channel)
         peers.append(peer)
-        model = {A7Motor: "a7", A7liteMotor: "a7_lite", MotorV2: "p7"}[kind]
+        model = {A7Motor: "a7", A7liteMotor: "a7_lite", MotorV2: "p7", H75Motor: "h75"}[
+            kind
+        ]
         adapter = (
             CANMessageDispatcher(channel, "virtual")
             if request.param == "dispatcher"
             else ManagedCANDispatcher(channel, "virtual", model, "left")
         )
         adapters.append(adapter)
-        backend = (
-            adapter if request.param == "dispatcher" else adapter._transport._dispatcher
-        )
+        backend = adapter if request.param == "dispatcher" else virtual_drivers[channel]
         return adapter, backend, peer
 
     try:
         yield create
     finally:
-        try:
-            for adapter in adapters:
-                adapter.stop()
-                # Transport signals callback exit before Python finishes the
-                # thread bootstrap. Join that final Windows scheduling window.
-                adapter._recv_thread.join(timeout=1.0)
-                assert not adapter._recv_thread.is_alive()
-                assert not adapter._tx.get_health().running
-        finally:
-            for peer in peers:
-                peer.shutdown()
+        for adapter in adapters:
+            adapter.stop()
+            assert not adapter._recv_thread.is_alive()
+            assert not adapter._tx.get_health().running
+        for peer in peers:
+            peer.shutdown()
 
 
 WRITE_CASES = [
+    (H75Motor, "set_velocity", (0.5,)),
+    (H75Motor, "set_acceleration", (1.0,)),
+    (H75Motor, "set_deceleration", (1.0,)),
+    (H75Motor, "set_velocity_kp", (2.0,)),
+    (H75Motor, "set_velocity_ki", (2.0,)),
+    (H75Motor, "set_position_kp", (2.0,)),
     (A7Motor, "enable", ()),
     (A7Motor, "disable", ()),
     (A7Motor, "reset_error", ()),
@@ -130,6 +132,85 @@ def test_physical_write_failure_raises_and_preserves_cache(
     assert actual == original
     # A single rejected frame must be reported even before the fatal threshold.
     assert adapter._tx.get_health().running
+
+
+@pytest.mark.parametrize(
+    "kind,mid,expected",
+    [
+        (A7Motor, 61, [(61, "87"), (61, "0d")]),
+        (H75Motor, 61, [(61, "87"), (61, "0d")]),
+        (
+            A7liteMotor,
+            61,
+            [(0x0600FD3D, "0100000000000000"), (0x1600FD3D, "0102030405060708")],
+        ),
+        (MotorV2, 66, [(66, "fffffffffffffffe"), (0x642, "6700000000001576")]),
+    ],
+)
+def test_calibrate_zero_writes_exactly_zero_then_save(
+    connection, monkeypatch, kind, mid, expected
+):
+    adapter, _, peer = connection(kind)
+    motor = kind(mid, adapter)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("managed maintenance fell back to Python checked writes")
+
+    if isinstance(adapter, ManagedCANDispatcher):
+        monkeypatch.setattr(adapter, "_send_checked", forbidden)
+    motor.calibrate_zero()
+    frames = tuple(peer.recv(1) for _ in expected)
+    assert [
+        (frame.arbitration_id, bytes(frame.data).hex()) for frame in frames
+    ] == expected
+    assert peer.recv(0.02) is None
+
+
+@pytest.mark.parametrize(
+    "kind,mid,expected",
+    [
+        (A7Motor, 61, [(61, "0705"), (61, "2a01"), (61, "2a00")]),
+        (
+            A7liteMotor,
+            61,
+            [
+                (0x1200FD3D, "0570000001000000"),
+                (0x0300FD3D, "0000000000000000"),
+                (0x0400FD3D, "0000000000000000"),
+            ],
+        ),
+        (H75Motor, 61, [(61, "0706"), (61, "2a01"), (61, "2a00")]),
+        (MotorV2, 66, [(66, "fffffffffffffffc"), (66, "fffffffffffffffd")]),
+    ],
+)
+def test_managed_mode_and_enable_use_device_writer(
+    connection, monkeypatch, kind, mid, expected
+):
+    adapter, _, peer = connection(kind)
+    if not isinstance(adapter, ManagedCANDispatcher):
+        pytest.skip("native write check")
+    motor = kind(mid, adapter)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("managed lifecycle fell back to a Python sender")
+
+    monkeypatch.setattr(
+        motor, "_send_control" if kind is MotorV2 else "_send_checked", forbidden
+    )
+    motor.set_control_mode(ControlMode.PP)
+    if kind is H75Motor:
+        # This test checks the physical writes; its grouped readback has
+        # an independent all-axis virtual test.
+        motor._request_enable()
+        motor._request_disable()
+    else:
+        motor.enable()
+        motor.disable()
+    frames = tuple(peer.recv(0.5) for _ in expected)
+    assert [
+        (frame.arbitration_id, bytes(frame.data).hex()) for frame in frames
+    ] == expected
+    assert peer.recv(0.02) is None
 
 
 @pytest.mark.parametrize("kind", [A7Motor, A7liteMotor, MotorV2])
@@ -238,15 +319,14 @@ def test_motion_target_admission_stays_nonblocking(connection, monkeypatch, kind
     "kind,arm_kind", [(A7Motor, A7), (A7liteMotor, A7lite), (MotorV2, P7)]
 )
 def test_fatal_send_callback_does_not_deadlock_disable_motion_lock(
-    connection, monkeypatch, kind, arm_kind
+    connection, monkeypatch, kind, arm_kind, fatal_send
 ):
     adapter, backend, _ = connection(kind)
     arm = arm_kind.__new__(arm_kind)
     arm._motion_timer = MotionTimer()
     arm._motors = [kind(mid, adapter) for mid in range(61, 68)]
     adapter._on_bus_error = lambda error: arm._motion_timer.cancel()
-    adapter.MAX_CONSECUTIVE_ERRORS = 1
-    backend._max_consecutive_errors = 1
+    fatal_send(adapter, backend)
 
     def fail(message, **kwargs):
         raise can.CanOperationError("fatal physical write failure")
@@ -258,28 +338,43 @@ def test_fatal_send_callback_does_not_deadlock_disable_motion_lock(
     assert time.monotonic() - started < 0.5
 
 
-@pytest.mark.parametrize("kind", [A7Motor, A7liteMotor, MotorV2])
+@pytest.mark.parametrize(
+    "kind, motor_id, op, args",
+    [
+        (A7Motor, 61, "disable", ()),
+        (A7liteMotor, 61, "disable", ()),
+        (MotorV2, 61, "disable", ()),
+        (MotorV2, 66, "_write_flash_param", (11, bytes(4))),
+    ],
+    ids=["A7Motor", "A7liteMotor", "MotorV2", "P7Flash"],
+)
 def test_close_wakes_lifecycle_waiter_while_backend_is_blocked(
-    connection, monkeypatch, kind
+    connection,
+    monkeypatch,
+    kind,
+    motor_id,
+    op,
+    args,
 ):
     adapter, backend, _ = connection(kind)
-    motor = kind(61, adapter)
+    motor = kind(motor_id, adapter)
     motor._enabled = True
     entered, release = threading.Event(), threading.Event()
-    errors = []
+    errors, physical_writes = [], []
 
     def blocked(message, **kwargs):
+        physical_writes.append(message)
         entered.set()
         assert release.wait(2)
 
-    def disable():
+    def invoke():
         try:
-            motor.disable()
+            getattr(motor, op)(*args)
         except Exception as error:
             errors.append(error)
 
     monkeypatch.setattr(backend._bus, "send", blocked)
-    worker = threading.Thread(target=disable)
+    worker = threading.Thread(target=invoke)
     closer = threading.Thread(target=adapter.stop)
     worker.start()
     try:
@@ -295,6 +390,7 @@ def test_close_wakes_lifecycle_waiter_while_backend_is_blocked(
         if closer.ident is not None:
             closer.join(3)
         assert not closer.is_alive()
+    assert len(physical_writes) == 1
 
 
 def test_v2_heartbeat_after_enable_uses_new_hold_target(connection, monkeypatch):

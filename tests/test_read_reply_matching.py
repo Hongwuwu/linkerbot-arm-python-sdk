@@ -1,15 +1,18 @@
 """Address correlation through both real virtual-CAN backends and direct callbacks."""
 
 import struct
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 
 import can
 import pytest
 
+from linkerbot_arm._transport.can import ManagedCANDispatcher
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
 from linkerbot_arm.arm.p7.motor_v2 import MotorV2
 from linkerbot_arm.exceptions import TimeoutError
+from linkerbot_arm.relay import DataRelay
 from tests.test_transport_frames import FakeDispatcher
 from tests.test_transport_frames import link as link
 
@@ -37,7 +40,44 @@ def reply(cls, address, value=1.25):
     )
 
 
-def watch_sends(dispatcher, monkeypatch):
+def test_p7_managed_flash_does_not_use_python_relay(monkeypatch):
+    channel = f"p7-flash-{uuid.uuid4().hex}"
+
+    def old_read(*_args):
+        pytest.fail("managed P7 Flash read entered Python DataRelay.request")
+
+    monkeypatch.setattr(DataRelay, "request", old_read)
+    with (
+        can.Bus(interface="virtual", channel=channel) as peer,
+        ManagedCANDispatcher(channel, "virtual", "p7", "left") as dispatcher,
+        ThreadPoolExecutor() as worker,
+    ):
+        motor = MotorV2(66, dispatcher)
+        result = worker.submit(motor.read_version)
+        request = peer.recv(0.5)
+        assert (
+            request.arbitration_id == 0x642
+            and bytes(request.data).hex() == "670a000000000476"
+        )
+        peer.send(reply(MotorV2, 0x0B))
+        assert not result.done()
+        peer.send(
+            can.Message(
+                arbitration_id=0x642,
+                is_extended_id=False,
+                data=bytes.fromhex("420a250326ef00ff"),
+            )
+        )
+        assert result.result(1) == {
+            "firmware_version": "0xEF260325",
+            "hardware_version": None,
+        }
+
+
+def wire_request(dispatcher, cls, receive, monkeypatch):
+    if isinstance(dispatcher, ManagedCANDispatcher):
+        # Observed native reads use the same wire but bypass dispatcher.send.
+        return receive
     sent = Queue()
     original = dispatcher.send
 
@@ -46,7 +86,12 @@ def watch_sends(dispatcher, monkeypatch):
         sent.put(message)
 
     monkeypatch.setattr(dispatcher, "send", send)
-    return sent
+
+    def request():
+        sent.get(timeout=1)
+        return receive()
+
+    return request
 
 
 @pytest.mark.parametrize("cls", [A7liteMotor, MotorV2])
@@ -54,15 +99,13 @@ def test_late_other_address_cannot_complete_new_read(link, cls, monkeypatch):
     dispatcher, receive, feedback = link
     motor = cls(61 if cls is A7liteMotor else 66, dispatcher)
     addresses = (0x7016, 0x7024) if cls is A7liteMotor else (0x01, 0x0B)
-    sent = watch_sends(dispatcher, monkeypatch)
+    request = wire_request(dispatcher, cls, receive, monkeypatch)
     with pytest.raises(TimeoutError):
         read(motor, addresses[0], 0)
-    sent.get(timeout=1)
-    assert receive() is not None
+    assert request() is not None
     with ThreadPoolExecutor() as pool:
         future = pool.submit(read, motor, addresses[1])
-        sent.get(timeout=1)
-        assert receive() is not None
+        assert request() is not None
         feedback(reply(cls, addresses[0]))
         assert not future.done()
         feedback(reply(cls, addresses[1], 2.5))
@@ -75,14 +118,12 @@ def test_concurrent_different_addresses_accept_reordered_replies(
 ):
     dispatcher, receive, feedback = link
     motor = cls(61 if cls is A7liteMotor else 66, dispatcher)
-    sent = watch_sends(dispatcher, monkeypatch)
+    request = wire_request(dispatcher, cls, receive, monkeypatch)
     with ThreadPoolExecutor() as pool:
         first = pool.submit(read, motor, 1)
-        sent.get(timeout=1)
-        receive()
+        assert request() is not None
         second = pool.submit(read, motor, 2)
-        sent.get(timeout=1)
-        receive()
+        assert request() is not None
         feedback(reply(cls, 2, 2.5))
         assert second.result(1) == struct.pack("<f", 2.5)
         assert not first.done()
@@ -96,16 +137,14 @@ def test_same_address_serialization_timeout_cleanup_and_fast_reply(
 ):
     dispatcher, receive, feedback = link
     motor = cls(61 if cls is A7liteMotor else 66, dispatcher)
-    sent = watch_sends(dispatcher, monkeypatch)
+    request = wire_request(dispatcher, cls, receive, monkeypatch)
     with ThreadPoolExecutor() as pool:
         first = pool.submit(read, motor, 1)
-        sent.get(timeout=1)
-        receive()
+        assert request() is not None
         second = pool.submit(read, motor, 1)
         feedback(reply(cls, 1))
         assert first.result(1) == struct.pack("<f", 1.25)
-        sent.get(timeout=1)
-        receive()
+        assert request() is not None
         assert not second.done()
         feedback(reply(cls, 1, 2.5))
         assert second.result(1) == struct.pack("<f", 2.5)

@@ -7,7 +7,14 @@ from pydantic import BaseModel
 
 from linkerbot_arm.exceptions import ValidationError
 
-from .iq24 import DEFAULT_GEAR_RATIO, DEFAULT_RPM_FULL_SCALE, PROFILE_VELOCITY_SCALE
+from .iq24 import (
+    DEFAULT_CURRENT_FULL_SCALE_A,
+    DEFAULT_GEAR_RATIO,
+    DEFAULT_RPM_FULL_SCALE,
+    PROFILE_VELOCITY_SCALE,
+    profile_accel_iq_to_joint_rad_s2,
+    profile_velocity_iq_to_joint_rad_s,
+)
 
 
 class CurrentState(BaseModel):
@@ -25,7 +32,7 @@ class H75MotorConfig:
 
     gear_ratio: float = DEFAULT_GEAR_RATIO
     rpm_full_scale: float = DEFAULT_RPM_FULL_SCALE
-    current_full_scale_a: float = 33.0
+    current_full_scale_a: float = DEFAULT_CURRENT_FULL_SCALE_A
     profile_velocity_scale: float = PROFILE_VELOCITY_SCALE
 
     def __post_init__(self):
@@ -48,16 +55,16 @@ class H75MotorConfig:
     @property
     def max_velocity(self) -> float:
         """Joint rad/s cap shared by PP encoding and host motion planning."""
-        return (
-            self.rpm_full_scale
-            * 2
-            * math.pi
-            / 60
-            / self.gear_ratio
-            / self.profile_velocity_scale
+        return profile_velocity_iq_to_joint_rad_s(
+            1.0,
+            self.gear_ratio,
+            self.rpm_full_scale,
+            profile_velocity_scale=self.profile_velocity_scale,
         )
 
     @property
     def max_acceleration(self) -> float:
         """Joint rad/s² at normalized acceleration 1."""
-        return self.rpm_full_scale * 2 * math.pi / 60 / self.gear_ratio
+        return profile_accel_iq_to_joint_rad_s2(
+            1.0, self.gear_ratio, self.rpm_full_scale
+        )

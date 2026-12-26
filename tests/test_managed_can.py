@@ -6,16 +6,13 @@ import threading
 import time
 import uuid
 from collections import Counter
-from types import SimpleNamespace
 
 import can
 import pytest
-from linkerbot_transport import SendReceipt, TransportState
+from linkerbot_transport import TransportState, native
 from linkerbot_transport.can import CANTransport
-from linkerbot_transport.testing import FakeDispatcher
 
 from linkerbot_arm._transport import can as managed
-from linkerbot_arm._transport import pacing
 from linkerbot_arm.arm.a7.motor import A7Motor, SensorType
 from linkerbot_arm.exceptions import CANError, TimeoutError
 
@@ -27,27 +24,63 @@ def wait_until(predicate, timeout=2):
         time.sleep(0.001)
 
 
+class VirtualBus:
+    """Replace only the I/O layer below the C++ writer and receive router."""
+
+    def __init__(self, *, interface, **kwargs):
+        assert interface == "virtual"
+        self.incoming = queue.Queue()
+        self.sent = []
+        self.error = None
+        self.stop_error = None
+
+    def recv(self, timeout):
+        if self.error is not None:
+            raise self.error
+        try:
+            return self.incoming.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def emit(self, message):
+        self.incoming.put(message)
+
+    def send(self, message, **kwargs):
+        self.send_now(message)
+
+    def send_now(self, message):
+        self.sent.append(message)
+
+    def disconnect(self, error):
+        self.error = error
+
+    def shutdown(self):
+        if self.stop_error is not None:
+            error, self.stop_error = self.stop_error, None
+            raise error
+
+
+def assert_frames(actual, expected):
+    assert len(actual) == len(expected)
+    assert all(a.equals(b) for a, b in zip(actual, expected))
+
+
 @pytest.fixture
-def connection(monkeypatch):
-    backends = []
+def connection(monkeypatch, virtual_drivers, native_cycle_timer):
     adapters = []
 
-    def transport(name, backend, **kwargs):
-        def create(on_error):
-            dispatcher = FakeDispatcher(on_error)
-            backends.append(dispatcher)
-            return dispatcher
-
-        return CANTransport(name, backend, dispatcher_factory=create, **kwargs)
-
-    monkeypatch.setattr(managed, "CANTransport", transport)
+    # Exercise each requested backend's model-specific pacing without hardware.
+    monkeypatch.setattr(
+        managed, "CANTransport", lambda name, backend: CANTransport(name, "virtual")
+    )
+    monkeypatch.setattr(native, "open_bus", VirtualBus)
 
     def create(model="a7", side="left", on_error=None, backend_type="virtual"):
         adapter = managed.ManagedCANDispatcher(
             "virtual", backend_type, model, side, on_error
         )
         adapters.append(adapter)
-        return adapter, backends[-1]
+        return adapter, virtual_drivers["virtual"]._bus
 
     yield create
     for adapter in adapters:
@@ -66,18 +99,10 @@ def connection(monkeypatch):
     ],
 )
 def test_model_pacing_preserves_drive_and_backend_budget(
-    connection, monkeypatch, model, backend_type, period
+    connection, model, backend_type, period
 ):
     adapter, backend = connection(model, backend_type=backend_type)
-    elapsed = [0.0]
-    monkeypatch.setattr(
-        managed, "time", SimpleNamespace(perf_counter=lambda: elapsed[0])
-    )
-    monkeypatch.setattr(
-        managed,
-        "wait_for_send_deadline",
-        lambda deadline, stopped: elapsed.__setitem__(0, deadline),
-    )
+    assert adapter._transport._period == round(period * 1e6)
     # Exercise the configured dispatcher with the complete H75 query sweep.
     messages = [
         can.Message(arbitration_id=mid, data=[cmd], is_extended_id=False)
@@ -85,14 +110,14 @@ def test_model_pacing_preserves_drive_and_backend_budget(
         for cmd in (6, 5, 4)
     ]
     for message in messages:
-        adapter._dispatch(message)
-    assert backend.sent == messages
-    assert elapsed[0] == pytest.approx(len(messages) * period)
+        adapter.send(message)
+    wait_until(lambda: len(backend.sent) == len(messages))
+    assert_frames(backend.sent, messages)
 
 
 @pytest.mark.parametrize("model", ["a7", "a7_lite", "p7", "h75"])
 @pytest.mark.parametrize("side,mid", [("left", 61), ("right", 51)])
-def test_routes_preserve_original_frame_identity(connection, model, side, mid):
+def test_routes_preserve_original_frame_fields(connection, model, side, mid):
     adapter, backend = connection(model, side)
     received = []
     adapter.subscribe(received.append)
@@ -104,17 +129,19 @@ def test_routes_preserve_original_frame_identity(connection, model, side, mid):
     )
     backend.emit(message)
     wait_until(lambda: len(received) == 1)
-    assert received == [message]
-    assert received[0] is message
+    assert_frames(received, [message])
     assert adapter.can_interface.interface_name == "virtual"
     if model == "p7":
         flash = can.Message(arbitration_id=0x600 + mid + 6, is_extended_id=False)
         backend.emit(flash)
         wait_until(lambda: len(received) == 2)
-        assert received[-1] is flash
+        assert received[-1].equals(flash)
     adapter.unsubscribe(received.append)
+    # Wait for a second observer so the check cannot race delivery.
+    observed = threading.Event()
+    adapter.subscribe(lambda _: observed.set())
     backend.emit(message)
-    wait_until(lambda: adapter._route.get_health().queue_depth == 0)
+    assert observed.wait(1)
     assert len(received) == (2 if model == "p7" else 1)
 
 
@@ -124,7 +151,7 @@ def test_same_number_with_wrong_frame_format_and_other_motor_do_not_route(connec
     adapter.subscribe(received.append)
     backend.emit(can.Message(arbitration_id=61, is_extended_id=True))
     backend.emit(can.Message(arbitration_id=51, is_extended_id=False))
-    assert adapter.get_health()[0].route_misses == 2
+    wait_until(lambda: adapter.get_health()[0].route_misses == 2)
     assert received == []
 
 
@@ -169,10 +196,11 @@ def test_async_fifo_is_bounded_and_close_does_not_replay_pending_targets(
         closer = threading.Thread(target=adapter.stop)
         closer.start()
         assert adapter._stopped.wait(1)
+        wait_until(lambda: adapter._tx.get_health().pending_fifo == 0)
         release.set()
         closer.join(2)
         assert not closer.is_alive()
-        assert backend.sent == [messages[0]]
+        assert_frames(backend.sent, [messages[0]])
         with pytest.raises(RuntimeError, match="stopped"):
             adapter.send(messages[3])
         assert adapter.get_health()[0].state is TransportState.CLOSED
@@ -180,76 +208,43 @@ def test_async_fifo_is_bounded_and_close_does_not_replay_pending_targets(
         release.set()
 
 
-def test_fifo_order_and_legacy_successful_send_spacing(connection, monkeypatch):
+def test_fifo_order_and_native_successful_send_spacing(connection):
     adapter, backend = connection()
-    times = []
-
-    def record_start():
-        started = time.perf_counter()
-        times.append(started)
-        return started
-
-    # The successful-send period starts at _dispatch, before transport locks
-    # and receipt creation. Backend starts can be closer when that frontend
-    # overhead differs between frames; sample the actual pacing clock boundary.
-    monkeypatch.setattr(managed, "time", SimpleNamespace(perf_counter=record_start))
     messages = [can.Message(arbitration_id=61, data=[n]) for n in range(12)]
-    for message in messages:
-        assert adapter.send(message) is None
-    wait_until(lambda: len(backend.sent) == len(messages))
-    assert backend.sent == messages
-    assert len(times) == len(messages)
+    receipts = [adapter._tx.submit_fifo(m, endpoint_id="arm") for m in messages]
+    # Compare C++ claim times. Virtual bus entry is subject to GIL scheduling.
+    times = [r.result(timeout=1).claimed_at_s for r in receipts]
+    assert_frames(backend.sent, messages)
     intervals = [b - a for a, b in zip(times, times[1:])]
     minimum = adapter.SEND_INTERVAL_S * 0.8
-    assert all(interval >= minimum for interval in intervals), {
-        "intervals_s": intervals,
-        "minimum_s": minimum,
-    }
+    assert all(interval >= minimum for interval in intervals), intervals
 
 
-def test_frontend_delay_is_included_in_successful_send_period(monkeypatch):
-    elapsed = [0.0]
-    starts = []
-    backend_starts = []
-    sent = []
+def test_long_physical_send_holds_next_claim(connection):
+    adapter, backend = connection()
+    entered, release = threading.Event(), threading.Event()
+    original = backend.send_now
 
-    def record_start():
-        starts.append(elapsed[0])
-        return elapsed[0]
+    def stalled(message):
+        if not backend.sent:
+            entered.set()
+            assert release.wait(2)
+        original(message)
 
-    def send(message):
-        if not sent:
-            # Model first-frame lock/receipt overhead or preemption before the
-            # backend. It consumes the existing send period, not an extra one.
-            elapsed[0] += 0.00012
-        backend_starts.append(elapsed[0])
-        sent.append(message)
-        return SendReceipt.completed()
-
-    def wait(remaining):
-        elapsed[0] += remaining
-
-    monkeypatch.setattr(managed, "time", SimpleNamespace(perf_counter=record_start))
-    monkeypatch.setattr(
-        pacing, "time", SimpleNamespace(perf_counter=lambda: elapsed[0])
-    )
-    monkeypatch.setattr(pacing, "sys", SimpleNamespace(platform="linux"))
-    adapter = SimpleNamespace(
-        SEND_INTERVAL_S=0.0003,
-        _lock=threading.RLock(),
-        _require_running=lambda: None,
-        _transport=SimpleNamespace(send=send),
-        _stopped=SimpleNamespace(is_set=lambda: False, wait=wait),
-    )
+    backend.send_now = stalled
     messages = [can.Message(arbitration_id=61, data=[n]) for n in range(2)]
-    for message in messages:
-        managed.ManagedCANDispatcher._dispatch(adapter, message)
-
-    assert sent == messages
-    assert starts[1] - starts[0] == pytest.approx(adapter.SEND_INTERVAL_S)
-    assert backend_starts[1] - backend_starts[0] == pytest.approx(0.00018)
-    # The old backend-boundary assertion would reject this valid 300 us period.
-    assert backend_starts[1] - backend_starts[0] < adapter.SEND_INTERVAL_S * 0.8
+    try:
+        first, second = [
+            adapter._tx.submit_fifo(m, endpoint_id="arm") for m in messages
+        ]
+        assert entered.wait(1)
+        assert not release.wait(10 * adapter.SEND_INTERVAL_S)
+        assert first.claimed_at_s is not None
+        assert second.claimed_at_s is None
+    finally:
+        release.set()
+    second.result(timeout=1)
+    assert_frames(backend.sent, messages)
 
 
 def test_configuration_writes_complete_while_all_joints_keep_polling(connection):
@@ -288,13 +283,11 @@ def test_configuration_writes_complete_while_all_joints_keep_polling(connection)
         )
 
     backend.send_now = device_reply
-    workers = [adapter._recv_thread, adapter._tx._worker]
-    scheduler = None
+    workers = [adapter._recv_thread, adapter._transport._thread]
     try:
         for motor in motors:
             motor.start_polling(dict.fromkeys(sensors, 0.03))
-        scheduler = adapter._arm_periodic_scheduler
-        workers.append(scheduler._thread)
+        assert getattr(adapter, "_arm_periodic_scheduler", None) is None
         wait_until(
             lambda: all(
                 all(
@@ -342,7 +335,8 @@ def test_configuration_writes_complete_while_all_joints_keep_polling(connection)
         for motor in motors:
             motor.stop_polling()
         adapter.stop()
-    assert scheduler is not None and not scheduler._tasks
+    assert not adapter._arm_cycle._monitors
+    assert adapter._transport._cycle_notify is None
     assert all(not worker.is_alive() for worker in workers)
     assert all(
         not relay._waiters and not relay._request_lock.locked()
@@ -402,7 +396,7 @@ def test_receive_overflow_becomes_visible_fault(connection):
         assert entered.wait(1)
         for _ in range(257):
             backend.emit(message)
-        assert adapter.get_health()[0].rx_overflows == 1
+        wait_until(lambda: adapter.get_health()[0].rx_overflows == 1)
         release.set()
         wait_until(lambda: not adapter._recv_thread.is_alive())
         assert "overflow" in str(faults[0])
@@ -415,7 +409,8 @@ def test_close_failure_retains_transport_for_explicit_retry(connection):
     backend.stop_error = OSError("shutdown failed")
     with pytest.raises(CANError, match="shutdown failed"):
         adapter.stop()
-    assert adapter.get_health()[0].state is TransportState.FAULTED
+    assert adapter.get_health()[0].state is TransportState.CLOSING
+    assert not adapter.get_health()[1].running
     adapter.stop()
     assert adapter.get_health()[0].state is TransportState.CLOSED
 
@@ -512,11 +507,15 @@ def test_only_addressed_motor_receives_frame_and_observers_keep_order(
         }.get(model, 67),
         is_extended_id=model == "a7_lite",
     )
-    expected = [("before", message), (67, message), ("after", message)]
     backend.emit(message)
     wait_until(lambda: len(seen) >= 3)
+    first = seen[0][1]
+    assert first.equals(message)
+    expected = [("before", first), (67, first), ("after", first)]
     assert seen == expected
     adapter.unsubscribe(target._on_message)
     backend.emit(message)
     wait_until(lambda: len(seen) >= 5)
-    assert seen == expected + [("before", message), ("after", message)]
+    second = seen[3][1]
+    assert second.equals(message)
+    assert seen == expected + [("before", second), ("after", second)]

@@ -1,132 +1,117 @@
 """Validate a whole Cartesian line and retime it with one shared time scale."""
 
 import math
+import warnings
 
-from linkerbot_arm.arm.common._motion import trapezoidal_duration
+from linkerbot_arm.arm.common import _native_planning as native
+from linkerbot_arm.arm.common._motion import validate_target
 from linkerbot_arm.arm.common._stream import WAYPOINT_INTERVAL, plan_linear
 from linkerbot_arm.exceptions import ValidationError
-
-MAX_LINEAR_WAYPOINTS = 100_000
 
 
 class LinearPlanningError(ValidationError):
     """Rejected before any position target or drive parameter is written."""
 
 
-def _peaks(start, waypoints):
-    # Include the initial and terminal rest conditions. Reversal must satisfy
-    # both acceleration and braking bounds, rather than resetting velocity.
-    peaks = [[0.0] * len(start) for _ in range(3)]
-    previous = [0.0] * len(start)
-    position = start
-    for target in [*waypoints, waypoints[-1]]:
-        following = [
-            (goal - initial) / WAYPOINT_INTERVAL
-            for goal, initial in zip(target, position)
-        ]
-        for i, (old, new) in enumerate(zip(previous, following)):
-            change = abs(new - old) / WAYPOINT_INTERVAL
-            reversing = old * new < 0
-            speeding = abs(new) > abs(old)
-            peaks[0][i] = max(peaks[0][i], abs(new))
-            if speeding or reversing:
-                peaks[1][i] = max(peaks[1][i], change)
-            if not speeding or reversing:
-                peaks[2][i] = max(peaks[2][i], change)
-        position, previous = target, following
-    return peaks
+def check_line_rates(
+    velocity, angular_velocity, acceleration, angular_acceleration, *, strict=False
+):
+    """Preserve H75's stricter public type contract while sharing MoveL bounds."""
+    values = (velocity, angular_velocity, acceleration, angular_acceleration)
+    if strict:
+        values = tuple(
+            v if isinstance(v, (int, float)) and not isinstance(v, bool) else math.nan
+            for v in values
+        )
+    i = native.invalid_line_rate(*values)
+    if i is not None:
+        name = (
+            "max_velocity",
+            "max_angular_velocity",
+            "acceleration",
+            "angular_acceleration",
+        )[i]
+        maximum = native.line_maxima[i]
+        if strict:
+            raise ValidationError(f"{name} must be finite and in (0, {maximum}]")
+        raise ValidationError(f"{name} {values[i]} out of range (0, {maximum}]")
+
+
+def line_start(arm, angles, pose, *, validate=False):
+    """Read once unless supplied, then compare the supplied pose with FK."""
+    if angles is None:
+        if pose is not None:
+            raise ValueError(
+                "current_angles must be provided when current_pose is specified."
+            )
+        angles = arm.get_angles()
+    if validate:
+        validate_target(arm, angles)
+    actual = arm._kx.forward_kinematics(angles)
+    if pose is not None:
+        if arm._poses_close(actual, pose):
+            return angles, pose
+        warnings.warn(
+            "current_pose does not match FK(current_angles). Using FK result instead.",
+            stacklevel=3,
+        )
+    return angles, actual
 
 
 def plan_bounded_linear(
     arm, current_pose, current_angles, target_pose, *, profiles, **requested
 ):
     """Retime the line against supplied joint bounds, skipping unused ramps."""
-    from scipy.spatial.transform import Rotation
 
-    distance = math.dist(current_pose.to_list()[:3], target_pose.to_list()[:3])
-    start_rotation = Rotation.from_euler(
-        "zyx", [current_pose.rz, current_pose.ry, current_pose.rx]
-    )
-    end_rotation = Rotation.from_euler(
-        "zyx", [target_pose.rz, target_pose.ry, target_pose.rx]
-    )
-    angle = (start_rotation.inv() * end_rotation).magnitude()
-    duration = max(
-        trapezoidal_duration(
-            distance, requested["max_velocity"], requested["acceleration"]
-        ),
-        trapezoidal_duration(
-            angle, requested["max_angular_velocity"], requested["angular_acceleration"]
-        ),
-    )
-    scale = 1.0
-    for _ in range(8):
-        if arm._motion_timer._wait_cancelled(0):
-            return [], None
-        # A discontinuous IK branch must not grow into an unbounded allocation
-        # while retiming. Reject the request before constructing pose samples.
-        if (
-            not math.isfinite(duration * scale)
-            or duration * scale / WAYPOINT_INTERVAL > MAX_LINEAR_WAYPOINTS
-        ):
-            raise LinearPlanningError(
-                "MoveL exceeds the 100000-waypoint planning capacity; no targets sent"
-            )
-        effective = {
-            name: value / scale ** (2 if "acceleration" in name else 1)
-            for name, value in requested.items()
-        }
-        # Tighten with the sampling displacement and start-up acceleration.
-        # Point-to-point IK keeps its original 0.1 mm default tolerance.
-        tolerance = max(
-            1e-12,
-            min(
-                1e-8,
-                effective["acceleration"] * WAYPOINT_INTERVAL**2 * 1e-4,
-                effective["angular_acceleration"] * WAYPOINT_INTERVAL**2 * 1e-4,
-            ),
-        )
-        waypoints = plan_linear(
+    def sample(speed, acceleration, angular_speed, angular_acceleration, tolerance):
+        return plan_linear(
             arm,
             current_pose,
             current_angles,
             target_pose,
+            max_velocity=speed,
+            acceleration=acceleration,
+            max_angular_velocity=angular_speed,
+            angular_acceleration=angular_acceleration,
             ik_tolerance=tolerance,
-            **effective,
         )
-        if not waypoints or arm._motion_timer._wait_cancelled(0):
-            return [], None
-        peaks = _peaks(current_angles, waypoints)
-        ratio = max(
-            (
-                max(peak / bound for peak, bound in zip(measured, bounds)) ** power
-                for measured, bounds, power in zip(peaks, profiles or (), (1, 0.5, 0.5))
-                if bounds is not None
-            ),
-            default=1.0,
-        )
-        if ratio <= 1 + 1e-8:
-            return waypoints, {
-                "time_scale": scale,
-                "duration_s": (len(waypoints) + 1) * WAYPOINT_INTERVAL,
-                "waypoints": len(waypoints),
-                "requested_velocity": requested["max_velocity"],
-                "planned_velocity": min(
-                    effective["max_velocity"],
-                    math.sqrt(distance * effective["acceleration"]),
-                ),
-                "planned_angular_velocity": min(
-                    effective["max_angular_velocity"],
-                    math.sqrt(angle * effective["angular_acceleration"]),
-                ),
-                "peak_joint_velocity": peaks[0],
-                "peak_joint_acceleration": peaks[1],
-                "peak_joint_deceleration": peaks[2],
-                "joint_limits_applied": profiles is not None,
-            }
-        if not math.isfinite(ratio):
-            break
-        scale *= max(1.02, ratio * 1.02)
-    raise LinearPlanningError(
-        "MoveL cannot satisfy joint velocity/acceleration/deceleration limits; no targets sent"
+
+    rates = (
+        requested["max_velocity"],
+        requested["acceleration"],
+        requested["max_angular_velocity"],
+        requested["angular_acceleration"],
     )
+    limits = (
+        [row if row is not None else [] for row in profiles]
+        if profiles
+        else [[], [], []]
+    )
+    kx = arm._kx
+    batch = hasattr(type(kx), "_can_batch_line") and kx._can_batch_line()
+    if batch:
+        from ._motion import _check_target_shape
+
+        _check_target_shape(arm, current_angles)
+        if current_pose == target_pose:
+            validate_target(arm, current_angles)
+    try:
+        points, summary = native.linear_plan(
+            current_angles,
+            current_pose.to_list(),
+            target_pose.to_list(),
+            rates,
+            limits,
+            WAYPOINT_INTERVAL,
+            None if batch else sample,
+            arm._motion_timer._planner_cancel(),
+            kx._native_kinematics if batch else None,
+            kx.get_joint_limits() if batch else [],
+            kx._line_fallback if batch and not kx._builtin else None,
+            native=True,
+        )
+    except ValueError as error:
+        raise LinearPlanningError(str(error)) from error
+    if summary is not None:
+        summary["joint_limits_applied"] = profiles is not None
+    return points, summary

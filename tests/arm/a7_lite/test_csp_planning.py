@@ -2,12 +2,12 @@
 
 import struct
 import threading
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import can
 import pytest
+from linkerbot_transport._native_tx import monotonic
 
 from linkerbot_arm import (
     A7lite,
@@ -33,7 +33,7 @@ def arm():
     arm._closed = False
     arm._control_modes = [ControlMode.CSP] * 7
     arm._kx.forward_kinematics = lambda _: ORIGIN
-    stamp = time.monotonic()
+    stamp = monotonic()
     for motor in arm._motors:
         motor._enabled = True
         motor._limit_spd = 0.25
@@ -96,9 +96,7 @@ def test_line_validates_all_waypoints_before_one_is_sent(arm):
     assert points(arm)[-1] == pytest.approx([0.00002] * 7)
 
 
-def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(
-    arm, monkeypatch
-):
+def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(arm):
     entered, release = threading.Event(), threading.Event()
 
     def inverse(*a, **kw):
@@ -112,11 +110,6 @@ def test_stop_while_ik_is_active_blocks_external_targets_and_late_results(
         assert entered.wait(1)
         with pytest.raises(StateError, match="external"):
             arm.set_csp_angles([0.01] * 7)
-        for motor in arm._motors:
-            monkeypatch.setattr(motor, "_query_drive_state", lambda: (True, 0))
-            monkeypatch.setattr(motor, "_read_run_mode", lambda: 5)
-        with pytest.raises(StateError, match="before changing control modes"):
-            arm.set_control_mode(ControlMode.PP)
         with pytest.raises(StateError, match="during an SDK motion"):
             arm.set_joint_limits([(-1, 1)] * 7)
         with pytest.raises(StateError, match="during an SDK motion"):
@@ -192,7 +185,7 @@ def test_enable_replaces_cancelled_target_before_next_csp_move(arm, monkeypatch)
             motor,
             "_query_enable_after_command",
             lambda timeout_s, motor=motor: JointEnableState(
-                motor._id, motor._enabled, time.monotonic(), 0
+                motor._id, motor._enabled, monotonic(), 0
             ),
         )
 

@@ -5,6 +5,7 @@ import threading
 
 import pytest
 
+from linkerbot_arm import A7lite
 from linkerbot_arm.exceptions import CANError
 
 from . import test_arm_transport_lifecycle as lifecycle
@@ -14,7 +15,7 @@ constructed_arm = lifecycle.constructed_arm
 
 @pytest.mark.parametrize("stage", ["kinematics", "discovery", "initial"])
 @pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
-def test_legacy_failed_constructor_releases_workers(
+def test_failed_constructor_releases_workers(
     constructed_arm, monkeypatch, stage, error_type
 ):
     cls, construct, events = constructed_arm
@@ -28,8 +29,10 @@ def test_legacy_failed_constructor_releases_workers(
         from linkerbot_arm.arm.kinetix import ArmKinetix
 
         monkeypatch.setattr(ArmKinetix, "from_builtin", fail)
+    elif stage == "discovery" and cls is A7lite:
+        monkeypatch.setattr(cls, "_initialize_native", fail)
     elif stage == "discovery":
-        monkeypatch.setattr(cls, "_check_motors", fail)
+        monkeypatch.setattr(module, "initialize_scalar", fail)
     else:
         motor = getattr(
             module,
@@ -45,16 +48,15 @@ def test_legacy_failed_constructor_releases_workers(
     assert events[-1] == ("close_bus",)
 
 
-@pytest.mark.parametrize("backend", ["dispatcher", "cantransport"])
 def test_close_failure_is_visible_and_physical_shutdown_retries(
-    constructed_arm, monkeypatch, backend
+    constructed_arm, monkeypatch, virtual_drivers
 ):
     _, construct, _ = constructed_arm
-    monkeypatch.setenv("LINKERBOT_ARM_TRANSPORT", backend)
     arm = construct("left")
     adapter = arm._can_dispatcher
-    dispatcher = adapter if backend == "dispatcher" else adapter._transport._dispatcher
-    shutdown = dispatcher._bus.shutdown
+    owner = virtual_drivers[adapter.can_interface.interface_name]
+    bus = owner._bus
+    shutdown = bus.shutdown
     attempts = []
 
     def shutdown_once_fails():
@@ -63,32 +65,29 @@ def test_close_failure_is_visible_and_physical_shutdown_retries(
             raise OSError("physical shutdown failed")
         shutdown()
 
-    monkeypatch.setattr(dispatcher._bus, "shutdown", shutdown_once_fails)
+    monkeypatch.setattr(bus, "shutdown", shutdown_once_fails)
     try:
         with pytest.raises(CANError, match="physical shutdown failed"):
             arm.close()
         assert arm._closed
         assert not arm._resources_closed
-        assert not dispatcher._shutdown_complete
+        assert not bus._is_shutdown
         arm.close()
         arm.close()
         assert len(attempts) == 2
         assert arm._resources_closed
-        assert dispatcher._shutdown_complete
-        assert dispatcher._bus._is_shutdown
-        assert not dispatcher._recv_thread.is_alive()
+        assert bus._is_shutdown
+        assert not adapter._recv_thread.is_alive()
     finally:
-        monkeypatch.setattr(dispatcher._bus, "shutdown", shutdown)
+        monkeypatch.setattr(bus, "shutdown", shutdown)
         arm.close()
 
 
-@pytest.mark.parametrize("backend", ["dispatcher", "cantransport"])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_interrupted_motion_wait_still_closes_and_preserves_interrupt(
-    constructed_arm, monkeypatch, backend, cleanup_fails, caplog
+    constructed_arm, monkeypatch, cleanup_fails, caplog
 ):
     _, construct, _ = constructed_arm
-    monkeypatch.setenv("LINKERBOT_ARM_TRANSPORT", backend)
     arm = construct("left")
     adapter = arm._can_dispatcher
     stop = adapter.stop
@@ -119,12 +118,10 @@ def test_interrupted_motion_wait_still_closes_and_preserves_interrupt(
         arm.close()
 
 
-@pytest.mark.parametrize("backend", ["dispatcher", "cantransport"])
 def test_context_close_error_does_not_replace_application_error(
-    constructed_arm, monkeypatch, backend, caplog
+    constructed_arm, monkeypatch, caplog
 ):
     _, construct, _ = constructed_arm
-    monkeypatch.setenv("LINKERBOT_ARM_TRANSPORT", backend)
     arm = construct("left")
     adapter = arm._can_dispatcher
     stop = adapter.stop

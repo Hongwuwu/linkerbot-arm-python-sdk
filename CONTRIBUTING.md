@@ -1,0 +1,37 @@
+# 维护约定
+
+- 保持线性历史：功能分支基于最新 `origin/main` 开发，同步主分支使用 rebase，不创建 merge commit。PR 合并使用 squash、rebase 或 fast-forward；变基后的分支使用带明确远程旧提交校验的 `--force-with-lease` 推送。
+- arm 功能在 `linker-bot/linkerbot-arm-python-sdk` 维护，ROS2 消息/服务/启动配置在 `linker-bot/linkerbot-arm-ros2-sdk` 维护；默认分支均为 `main`。
+- 公共导入路径和已有函数调用保持兼容，包括现有集成使用的 `_set_angles` 与 motor 接口。
+- 新增功能优先用新方法或可选参数；修改已有签名前应提供明确迁移方案，不能直接重新生成基线掩盖破坏性变更。
+- `tests/compat/upstream_api.json` 固定初始来源。`tools/check_upstream.py` 用于确认初次提取，
+  后续有意修改实现后它可能报告差异；日常兼容性门禁使用 pytest 中的 API 测试。
+- 共享通信代码与完整 SDK 的修复通过独立 commit 审阅、回归和按需移植，不自动复制覆盖。
+- Transport 使用与项目依赖范围一致的配套 wheel 或源码。升级前验证 arm 接口、收发、关闭、
+  ROS2 adapter 和独立 wheel，并同步安装文档；本地必要检查通过后提交。
+- 单独安装 Transport 的可选清单是 `requirements/transport.txt`。旧后端名 dispatcher 仅作为
+  [原生连接的兼容别名](docs/TRANSPORT.md)。
+- CAN/CAN FD 后端实现和测试由 transport 维护；arm 保留兼容层与消息模型的测试，
+  包括既有异常、回执和关闭约定。升级时也验证与 hand 的共存安装及共享厂商库生命周期。
+- `docs/` 维护安装、快速开始、API 和用户迁移说明。临时 TODO、审查与过程记录放在
+  本地 `.local-notes/`，该目录不纳入 Git 和发行包，用户文档不链接到该目录。
+
+```bash
+# 先按 docs/INSTALLATION.md 安装配套 Transport。
+python -m pip install -e '.[kinetix,test,dev]'
+python -m pytest
+python -m build
+```
+
+测试默认排除硬件和交互用例。需要实际机械臂时，明确指定型号、CAN 和 marker，例如：
+
+```bash
+CAN_INTERFACE=can0 ARM_SIDE=left python -m pytest tests/arm/a7 -m 'hardware and not interactive'
+```
+
+修改打包或 URDF 后，必须在源码目录之外安装 wheel 验证导入和八个模型的加载。
+修改 ROS2 接入后，在安装新 SDK 的环境运行 ROS2 仓库 `tests/`；带 rclpy 的环境会额外运行真实节点测试。
+可运行 `python tools/check_ros2_adapter.py ../linkerbot-arm-ros2-sdk` 检查真实 adapter 的调用契约（路径按实际 checkout 调整）；
+该工具直接使用生产 loader 加载 `linkerbot_arm`，不创建旧命名空间别名；
+适配器契约检查不能替代实际节点和设备运行验证。
+发布前记录 Python、NumPy、SciPy、Pinocchio 版本以及真机验收结果，并更新 CHANGELOG。

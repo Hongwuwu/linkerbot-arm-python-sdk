@@ -26,6 +26,7 @@ from linkerbot_arm.exceptions import CANError as CANError
 from linkerbot_arm.exceptions import ValidationError as ValidationError
 
 from ._compat import adapt_errors, arm_errors
+from .ctypes_backend import _transport_message
 from .types import CANFDMessage
 from .types import dlc_to_length as dlc_to_length
 from .types import length_to_dlc as length_to_dlc
@@ -62,7 +63,7 @@ class SocketCANFDBackend(_backend.SocketCANFDBackend):
         if self._compat_closed:
             raise CANError("SocketCAN FD backend is closed")
         with arm_errors():
-            super().send(message, timeout_ms)
+            super().send(_transport_message(message), timeout_ms)
 
     def receive(self, max_frames: int = 64, timeout_ms: int = 10) -> list[CANFDMessage]:
         if self._compat_closed:

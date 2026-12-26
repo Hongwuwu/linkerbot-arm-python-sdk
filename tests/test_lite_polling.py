@@ -1,244 +1,188 @@
-"""Default complete-frame scheduler and unsupported-firmware errors."""
+"""A7 Lite polling and target replacement on the native virtual CAN session."""
 
 import time
+import uuid
+from collections import Counter
 from types import SimpleNamespace
 
-import can
 import pytest
+from can.interfaces.virtual import VirtualBus
 
-from linkerbot_arm import A7lite, PollingPlan, StateError, ValidationError
-from linkerbot_arm._transport import feedback_slots
-from linkerbot_arm.arm.a7_lite import a7_lite as lite_module
-from linkerbot_arm.periodic import scheduler_for
+from linkerbot_arm import A7lite, ControlMode, PollingPlan, StateError, ValidationError
+from linkerbot_arm._transport.can import ManagedCANDispatcher
 from tests.test_motion_batches import make_arm
-from tests.test_stop_resume import Dispatcher
+from tests.test_native_lite import feedback
 
-
-class ReportingDispatcher(Dispatcher):
-    def __init__(self, respond=True, reply_type=2, destination=0xFD, first_only=False):
-        self.callbacks = []
-        self.respond = respond
-        self.first_only = first_only
-        self.off_requests = set()
-        self.control_replies = set()
-        self.reply_type = reply_type
-        self.destination = destination
-        self.enabled = False
-        super().__init__()
-
-    def subscribe(self, callback):
-        self.callbacks.append(callback)
-
-    def dispatch(self, message):
-        result = super().dispatch(message)
-        kind = message.arbitration_id >> 24
-        mid = message.arbitration_id & 255
-        if self.respond and kind == 24:
-            if bytes(message.data)[6] == 0:
-                if self.first_only and mid in self.off_requests:
-                    return result
-                self.off_requests.add(mid)
-            self.reply(mid)
-        elif kind == 18 and mid in self.control_replies:
-            self.reply(mid)
-        return result
-
-    def reply(self, mid):
-        reply = can.Message(
-            arbitration_id=(
-                (self.reply_type << 24)
-                | (self.enabled << 23)
-                | (mid << 8)
-                | self.destination
-            ),
-            data=bytes.fromhex("800080008000012c"),
-            is_extended_id=True,
-        )
-        for callback in self.callbacks:
-            callback(reply)
-
-
-@pytest.mark.parametrize("bad", [-1, 501, float("nan"), float("inf"), True])
-def test_invalid_rate_is_rejected_before_any_change(bad):
-    d = ReportingDispatcher()
-    arm = make_arm(A7lite, d)
-    arm._closed = False
-    try:
-        with pytest.raises(ValidationError):
-            arm.start_polling(PollingPlan(joint_state_hz=bad))
-        assert not d.sent
-    finally:
-        d._tx.close()
-
-
-def test_complete_state_polling_stops_without_enabling_reports():
-    d = ReportingDispatcher()
-    arm = make_arm(A7lite, d)
-    arm._closed = False
-    try:
-        arm.start_polling(PollingPlan(joint_state_hz=300))
-        deadline = time.monotonic() + 1
-        while len(d.sent) < 35 and time.monotonic() < deadline:
-            time.sleep(0.001)
-        assert len(d.sent) >= 35
-        assert all(m._feedback.angle_received_at is not None for m in arm._motors)
-        assert arm._read_feedback().is_fresh(0.5)
-        worker = scheduler_for(d)._thread
-        arm.stop_polling()
-        assert not worker.is_alive()
-        assert all(bytes(m.data)[6] == 0 for m in d.sent)
-        count = len(d.sent)
-        time.sleep(0.02)
-        assert len(d.sent) == count
-    finally:
-        arm.stop_polling()
-        d._tx.close()
+_IDS = tuple(range(51, 58))
+_REPORT_OFF = bytes.fromhex("0102030405060000")
 
 
 @pytest.fixture
-def manual_polling(monkeypatch):
-    # Exercise reply attribution for direct (non-slotted) control, which
-    # still mixes with Type24 queries during planned motion/custom polling.
-    monkeypatch.setattr(lite_module, "start_feedback_slots", lambda *_: None)
-    tasks = []
-    scheduler = SimpleNamespace(
-        replace=lambda owner, new: tasks.extend(new), remove=lambda owner: tasks.clear()
+def polling_bus(monkeypatch, native_cycle_timer):
+    channel = f"lite-polling-{uuid.uuid4().hex}"
+    with (
+        VirtualBus(channel=channel) as peer,
+        ManagedCANDispatcher(channel, "virtual", "a7_lite", "right") as dispatcher,
+    ):
+        arm = make_arm(A7lite, dispatcher)
+        arm._closed = arm._polling = False
+        arm._control_modes = [ControlMode.PP] * 7
+        counts, sent = Counter(), []
+        rig = SimpleNamespace(
+            arm=arm, dispatcher=dispatcher, counts=counts, sent=sent, reply=None
+        )
+        send = VirtualBus.send
+
+        def respond(bus, message, *args, **kwargs):
+            result = send(bus, message, *args, **kwargs)
+            if bus is not peer:
+                kind, mid = message.arbitration_id >> 24, message.arbitration_id & 255
+                sent.append(message)
+                counts[mid, kind] += 1
+                reply = (
+                    rig.reply(mid, kind, counts[mid, kind])
+                    if rig.reply
+                    else feedback(mid)
+                )
+                if reply is not None:
+                    send(peer, reply)
+            return result
+
+        monkeypatch.setattr(VirtualBus, "send", respond)
+        try:
+            yield rig
+        finally:
+            arm.stop_polling()
+
+
+def wait_for(done, timeout=1.0):
+    end = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < end, "native polling did not make progress"
+        time.sleep(0.001)
+
+
+def test_native_plan_rejection_leaves_polling_intact(polling_bus):
+    arm, dispatcher = polling_bus.arm, polling_bus.dispatcher
+    arm.start_polling(PollingPlan(joint_state_hz=100))
+    slots = dispatcher._feedback_slots
+
+    with pytest.raises(
+        ValidationError, match="A7 Lite: temperature_hz must not exceed 500 Hz"
+    ):
+        arm.start_polling(PollingPlan(temperature_hz=501))
+    with pytest.raises(ValidationError, match="measured current"):
+        arm.start_polling(PollingPlan(joint_state_hz=100, current_hz=50))
+    for args, kwargs in [
+        ((), {}),
+        ((400,), {}),
+        (({0x06: 0.01},), {}),
+        ((), {"intervals": {}}),
+    ]:
+        with pytest.raises(TypeError):
+            arm.start_polling(*args, **kwargs)
+
+    assert dispatcher._feedback_slots is slots
+    wait_for(lambda: all(polling_bus.counts[mid, 24] >= 4 for mid in _IDS))
+
+
+def test_type2_stream_reuses_temperature_and_stops_without_report_on(polling_bus):
+    arm, dispatcher = polling_bus.arm, polling_bus.dispatcher
+    arm.start_polling(PollingPlan(joint_state_hz=100, temperature_hz=1))
+    assert dispatcher._feedback_slots.interval_s == 0.01
+    wait_for(lambda: all(polling_bus.counts[mid, 24] >= 4 for mid in _IDS))
+    assert arm._read_feedback().is_fresh(0.5)
+    assert arm.get_temperatures() == [30.0] * 7
+
+    arm.start_polling(PollingPlan(temperature_hz=50))
+    assert dispatcher._feedback_slots is None  # No grid to gate position writes.
+    baseline = polling_bus.counts.copy()
+    wait_for(
+        lambda: all(
+            polling_bus.counts[mid, 24] >= baseline[mid, 24] + 3 for mid in _IDS
+        )
     )
-    monkeypatch.setattr(lite_module, "scheduler_for", lambda dispatcher: scheduler)
-    dispatcher = ReportingDispatcher()
-    arm = make_arm(A7lite, dispatcher)
-    arm._closed = False
 
-    def poll():
-        before = len(dispatcher.sent)
-        for task in tasks:
-            receipt = task.begin(None)
-            if receipt is not None:
-                receipt.result(timeout=1)
-        frames = dispatcher.sent[before:]
-        assert all(frame.arbitration_id >> 24 == 24 for frame in frames)
-        return [frame.arbitration_id & 255 for frame in frames]
-
-    try:
-        arm.start_polling(PollingPlan(joint_state_hz=10))
-        yield arm, dispatcher, poll
-    finally:
-        arm.stop_polling()
-        dispatcher._tx.close()
-
-
-def test_real_control_reply_replaces_only_its_axis_and_only_once(manual_polling):
-    arm, dispatcher, poll = manual_polling
-    ids = list(range(51, 58))
-    assert poll() == ids
-
-    dispatcher.control_replies.add(51)
-    arm._set_angles([0.0] * 7)
-    arm._motors[0]._target_receipt.result(timeout=1)
-    assert poll() == ids[1:]
-    assert poll() == ids
-    assert poll() == ids
-    dispatcher.control_replies.update(ids)
-    arm._set_angles([0.0] * 7)
-    arm._motors[0]._target_receipt.result(timeout=1)
-    assert poll() == []  # all seven already have an extra fresh response
-    assert poll() == ids
-
-
-def test_missing_query_does_not_hide_missing_feedback_or_reuse_late_poll(
-    manual_polling,
-):
-    arm, dispatcher, poll = manual_polling
-    ids = list(range(51, 58))
-    assert poll() == ids
-    dispatcher.respond = False
-    assert poll() == ids
-
-    arm._set_angles([0.0] * 7)
-    arm._motors[0]._target_receipt.result(timeout=1)
-    dispatcher.reply(51)  # only the late reply to the earlier query
-    assert poll() == ids
-    assert poll() == ids
-
-
-def test_stale_control_reply_does_not_replace_a_query(manual_polling, monkeypatch):
-    arm, dispatcher, poll = manual_polling
-    ids = list(range(51, 58))
-    assert poll() == ids
-    arm._set_angles([0.0] * 7)
-    arm._motors[0]._target_receipt.result(timeout=1)
-    dispatcher.reply(51)
-    monkeypatch.setattr(
-        lite_module, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 0.2)
-    )
-    assert poll() == ids
-
-
-def test_missing_slotted_type2_does_not_update_cache_and_next_slot_queries(monkeypatch):
-    tasks = {}
-    scheduler = SimpleNamespace(
-        replace=lambda owner, new: tasks.update({owner: new}),
-        remove=lambda owner: tasks.pop(owner, None),
-        wake=lambda: None,
-    )
-    # Keep the synthetic deadlines ahead of the transport's real clock.
-    clock = SimpleNamespace(now=time.monotonic() + 10.0)
-    monkeypatch.setattr(feedback_slots, "scheduler_for", lambda _: scheduler)
-    monkeypatch.setattr(
-        feedback_slots, "time", SimpleNamespace(monotonic=lambda: clock.now)
-    )
-    monkeypatch.setattr(lite_module, "scheduler_for", lambda _: scheduler)
-    dispatcher = ReportingDispatcher()
-    arm = make_arm(A7lite, dispatcher)
-    arm._closed = False
-    try:
-        arm.start_polling(PollingPlan(joint_state_hz=500))
-        slots = dispatcher._feedback_slots
-        assert slots.interval_s == 0.002
-        motors = arm._motors
-        old_samples = [motor._type2_sample for motor in motors]
-        dispatcher.respond = False
-        clock.now += 0.0001
-        arm._set_angles([0.0] * 7)
-        for axis, motor in enumerate(motors):
-            due = slots.phase_for(motor) + slots.interval_s
-            clock.now = due + 1e-9
-            before = len(dispatcher.sent)
-            assert tasks[arm][axis].begin(None, due) is None
-            motor._target_receipt.result(timeout=1)
-            assert [f.arbitration_id >> 24 for f in dispatcher.sent[before:]] == [18]
-            assert motor._type2_sample == old_samples[axis]
-        for axis, motor in enumerate(motors):
-            due = slots.phase_for(motor) + 2 * slots.interval_s
-            clock.now = due + 1e-9
-            receipt = tasks[arm][axis].begin(None, due)
-            assert receipt is not None
-            receipt.result(timeout=1)
-            assert dispatcher.sent[-1].arbitration_id >> 24 == 24
-            assert motor._type2_sample == old_samples[axis]
-    finally:
-        arm.stop_polling()
-        dispatcher._tx.close()
+    arm.start_polling(PollingPlan())
+    # A previously claimed physical write can complete while stop returns.
+    time.sleep(0.03)
+    count = len(polling_bus.sent)
+    time.sleep(0.06)
+    assert len(polling_bus.sent) == count
+    assert not arm._polling and dispatcher._feedback_slots is None
+    assert all(bytes(m.data) == _REPORT_OFF for m in polling_bus.sent)
 
 
 @pytest.mark.parametrize(
-    "options",
-    [
-        {"respond": False},
-        {"reply_type": 24},
-        {"destination": 0x00},
-        {"first_only": True},
-    ],
+    "bad_reply", ["no_reply", "type24", "wrong_destination", "only_first"]
 )
-def test_missing_type2_ack_fails_without_enabling_reports(options):
-    d = ReportingDispatcher(**options)
-    arm = make_arm(A7lite, d)
-    arm._closed = False
-    try:
-        with pytest.raises(StateError, match="acknowledge"):
-            arm.start_polling(PollingPlan(joint_state_hz=300))
-        assert all(bytes(m.data)[6] == 0 for m in d.sent)
-        assert not getattr(arm, "_polling", False)
-        assert getattr(d, "_arm_periodic_scheduler", None) is None
-    finally:
-        d._tx.close()
+def test_unsupported_firmware_fails_without_enabling_reports(polling_bus, bad_reply):
+    def reply(mid, kind, run):
+        assert kind == 24
+        if mid != 54:
+            return feedback(mid)
+        if bad_reply == "type24":
+            return feedback(mid, kind=24)
+        if bad_reply == "wrong_destination":
+            return feedback(mid, destination=0)
+        if bad_reply == "only_first" and run == 1:
+            return feedback(mid)
+        return None
+
+    polling_bus.reply = reply
+    arm, dispatcher = polling_bus.arm, polling_bus.dispatcher
+    with pytest.raises(StateError, match=r"Motor 54 .*acknowledge"):
+        arm.start_polling(PollingPlan(joint_state_hz=300))
+    assert not arm._polling and dispatcher._feedback_slots is None
+    assert all(bytes(m.data) == _REPORT_OFF for m in polling_bus.sent)
+
+
+def test_native_grid_sends_all_target_axes_and_keeps_querying_after_lost_feedback(
+    polling_bus,
+):
+    arm, dispatcher = polling_bus.arm, polling_bus.dispatcher
+    # Respond during startup and drop all later responses from one axis. The
+    # missing axis must keep being probed but cannot publish a newer sample.
+    polling_bus.reply = lambda mid, kind, run: (
+        feedback(mid) if mid != 51 or (kind == 24 and run <= 2) else None
+    )
+    arm.start_polling(PollingPlan(joint_state_hz=100))
+    old = arm._motors[0]._type2_sample
+    arm.set_angles([0.1] * 7)
+    receipt = dispatcher._last_target_receipt
+    receipt.result(timeout=1)
+    assert receipt.sent_frames == 7
+    assert {mid: polling_bus.counts[mid, 18] for mid in _IDS} == dict.fromkeys(_IDS, 1)
+    baseline = polling_bus.counts[51, 24]
+    wait_for(lambda: polling_bus.counts[51, 24] >= baseline + 2)
+    assert arm._motors[0]._type2_sample == old
+
+
+def test_native_non_slotted_type2_only_credits_an_extra_reply_once(polling_bus):
+    arm, dispatcher = polling_bus.arm, polling_bus.dispatcher
+    rounds = []
+
+    def reply(mid, kind, run):
+        if kind == 18:
+            # The wire has no sequence number. J1's outstanding query was
+            # answered; J2 still owes the reply that was dropped below.
+            return feedback(mid) if mid in (51, 52) else None
+        assert kind == 24
+        if mid == 57 and run in (4, 5):
+            rounds.append(polling_bus.counts.copy())
+        if mid == 52 and run == 3:  # Two report-OFF exchanges precede polling.
+            return None
+        return feedback(mid)
+
+    polling_bus.reply = reply
+    arm.start_polling(PollingPlan(temperature_hz=2))
+    assert dispatcher._feedback_slots is None
+    wait_for(lambda: polling_bus.counts[52, 24] == 3)
+    arm.set_angles([0.1] * 7)
+    dispatcher._last_target_receipt.result(timeout=1)
+
+    # Capture the actual wire counts at the last joint of each round. No
+    # inference from a sleep or a lack of frames within a host-side interval.
+    wait_for(lambda: len(rounds) == 2, timeout=3)
+    assert [rounds[0][mid, 24] for mid in _IDS] == [3, 4, 4, 4, 4, 4, 4]
+    assert [rounds[1][mid, 24] for mid in _IDS] == [4, 5, 5, 5, 5, 5, 5]

@@ -1,2 +1,2 @@
-# Runtime dependency for source installs.
-linkerbot-transport[can]>=1.0.1,<2.0.0
+# Keep this optional standalone install in sync with pyproject.toml.
+linkerbot-transport[can]>=2.0.0,<3

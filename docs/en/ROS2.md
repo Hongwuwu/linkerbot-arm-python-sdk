@@ -11,7 +11,7 @@
 
 Use the distribution's system Python, APT Pinocchio, and a venv with system packages. The ROS2 repository provides `constraints/ros-humble.txt` and `constraints/ros-jazzy.txt`, both using NumPy 1.26.4 and SciPy 1.13.1. Do not reuse another distribution's environment or build outputs.
 
-See the ROS2 [installation guide](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/INSTALLATION.md) for complete installation, or the [English developer preview](https://doc.linkerhub.work/sdk-doc/#/linkerbot-arm-ros2/docs/environment_setup.md?lang=en). Install both the SDK and Transport from the latest `main` branch of their respective repositories, without pinning a version, tag, or historical commit.
+See the ROS2 [installation guide](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/INSTALLATION.md) for complete installation, or the [English developer preview](https://doc.linkerhub.work/sdk-doc/#/linkerbot-arm-ros2/docs/environment_setup.md?lang=en). Install the paired SDK commit selected by ROS2's `requirements/source-versions.txt`. Do not pair Arm 2.x with Transport 1.x. Use matching Arm and Transport 2.0.0 wheels for your ROS Python version as described in the [installation guide](../INSTALLATION.md).
 
 With APT Pinocchio, install the base SDK without `[kinetix]`. APT provides the `pinocchio` module without PyPI `pin` distribution metadata. SDK construction requires Pinocchio even for joint-only control. The SDK's generic `constraints/ros2.txt` does not replace ROS2's distribution-specific profiles.
 
@@ -33,7 +33,7 @@ export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 
 The repository root is also accepted, but source variables do not override an importable SDK. Restart after changing the source. The loader does not use the old aggregate `linkerbot` namespace. The node checks `home_cancellable` and `wait_for_snapshot` before opening CAN.
 
-`CANTransport` is the default backend. Set `LINKERBOT_ARM_TRANSPORT=dispatcher` before starting a new node to select the low-level dispatcher. See [Communication Backends](../TRANSPORT.md). This affects only new instances and does not automatically restore motion after faults.
+Built-in CAN uses the native transport without additional configuration. Motion does not automatically resume after faults. See [Communication and Recovery](../TRANSPORT.md).
 
 ## Calls and Responses
 
@@ -60,7 +60,7 @@ The SDK snapshot retains the oldest host reception time; rereading the cache doe
 The ROS2 environment script verifies ROS imports, SDK capabilities, and all six URDF FKs without constructing a device or opening CAN:
 
 ```bash
-python /path/to/linkerbot-arm-ros2/scripts/check_ros_environment.py
+python /path/to/linkerbot-arm-ros2-sdk/scripts/check_ros_environment.py
 python -m pip check
 ```
 
