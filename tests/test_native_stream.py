@@ -1,6 +1,7 @@
 """Owned trajectories on the built-in DeviceSession, with no physical CAN."""
 
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -250,13 +251,26 @@ def test_native_stream_checks_full_path_and_drive_state_before_send():
         assert peer.recv(0.03) is None
 
 
+def _stream_grid_interval(monkeypatch):
+    # Seven axes in 5 ms need sub-millisecond wakeups. Keep two polling
+    # rounds per waypoint on Windows, still within the native 10 ms grid.
+    if sys.platform == "win32":
+        monkeypatch.setattr(_stream, "WAYPOINT_INTERVAL", 0.02)
+        return 0.01
+    return 0.005
+
+
 @pytest.mark.parametrize("slotted", [False, True])
 def test_stream_window_preserves_order_receipts_and_preflight(monkeypatch, slotted):
     monkeypatch.setattr(_stream, "_WINDOW", 2)
     with stream_arm() as (arm, peer):
         dispatcher = arm._can_dispatcher
         slots = (
-            start_feedback_slots(dispatcher, 0.005, arm._motors) if slotted else None
+            start_feedback_slots(
+                dispatcher, _stream_grid_interval(monkeypatch), arm._motors
+            )
+            if slotted
+            else None
         )
         try:
             values = [[v * 0.001] * 7 for v in range(1, 8)]
@@ -384,7 +398,7 @@ def test_native_fault_between_waypoints_blocks_the_rest_of_the_stream(status, fa
         assert peer.recv(0.1) is None
 
 
-def test_p7_native_feedback_grid_alternates_reads_and_position_targets():
+def test_p7_native_feedback_grid_alternates_reads_and_position_targets(monkeypatch):
     with stream_arm(P7) as (arm, peer):
         arm._polling = False
         for motor in arm._motors[:5]:
@@ -392,7 +406,9 @@ def test_p7_native_feedback_grid_alternates_reads_and_position_targets():
         # Isolate the read/target grid from the initial idle holds.
         for motor in arm._motors[5:]:
             motor._heartbeat_ready = False
-        arm.start_polling(PollingPlan(joint_state_hz=200))
+        arm.start_polling(
+            PollingPlan(joint_state_hz=1 / _stream_grid_interval(monkeypatch))
+        )
         try:
             stream(arm, [[x] * 7 for x in (0.001, 0.002, 0.003)], settle=False)
             assert arm._can_dispatcher._last_target_receipt.sent_frames == 21
