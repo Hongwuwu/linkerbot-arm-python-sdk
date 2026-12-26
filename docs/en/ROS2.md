@@ -1,6 +1,6 @@
 # ROS2 Integration
 
-[linkerbot-arm-ros2](https://github.com/linker-bot/linkerbot-arm-ros2-sdk) connects `linkerbot_arm` to ROS2 for A7, A7 Lite, and P7. The ROS2 package remains `linker_arm_ros2`; the hand SDK and old aggregate SDK are unnecessary.
+[linkerbot-arm-ros2-sdk](https://github.com/linker-bot/linkerbot-arm-ros2-sdk) connects `linkerbot_arm` to ROS2 for A7, A7 Lite, and P7. The ROS2 package remains `linker_arm_ros2`; the hand SDK and old aggregate SDK are unnecessary.
 
 ## Installation and Environment
 
@@ -25,10 +25,10 @@ head -n 1 install/linker_arm_ros2/lib/linker_arm_ros2/arm_node
 python -c "import sys, linkerbot_arm; print(sys.executable, linkerbot_arm.__file__)"
 ```
 
-The loader first uses importable `linkerbot_arm`, then checks `LINKERBOT_ARM_SRC`, deprecated `LINKERBOT_SDK_SRC`, and nearby directories named `linkerbot-arm`. Install a renamed `linkerbot-arm-python` checkout or specify:
+The loader first uses importable `linkerbot_arm`, then checks `LINKERBOT_ARM_SRC`, deprecated `LINKERBOT_SDK_SRC`, and nearby directories named `linkerbot-arm`. Install a renamed `linkerbot-arm-python-sdk` checkout or specify:
 
 ```bash
-export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python/src
+export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 ```
 
 The repository root is also accepted, but source variables do not override an importable SDK. Restart after changing the source. The loader does not use the old aggregate `linkerbot` namespace. The node checks `home_cancellable` and `wait_for_snapshot` before opening CAN.
@@ -60,7 +60,7 @@ The SDK snapshot retains the oldest host reception time; rereading the cache doe
 The ROS2 environment script verifies ROS imports, SDK capabilities, and all six URDF FKs without constructing a device or opening CAN:
 
 ```bash
-python /path/to/linkerbot-arm-ros2/scripts/check_ros_environment.py
+python /path/to/linkerbot-arm-ros2-sdk/scripts/check_ros_environment.py
 python -m pip check
 ```
 

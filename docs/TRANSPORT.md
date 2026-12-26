@@ -8,7 +8,7 @@ A7、A7lite、P7、H75 统一使用 C++ Transport。构造函数、运动、状�
 源码开发时，按同一指南的开发步骤安装。安装过程不会连接硬件。
 新建 arm 对象仍会打开通道、检查电机并读取初始状态。
 
-ROS2 环境按 [ROS2 接入](ROS2.md) 使用系统兼容的运动学依赖，安装基础 arm，省略 `kinetix` extra。`linkerbot-arm-ros2` 的节点同样默认使用 `CANTransport`，沿用现有 PP 控制调用；这不增加 ROS2 的 MIT/CSP Topic 或 Service。
+ROS2 环境按 [ROS2 接入](ROS2.md) 使用系统兼容的运动学依赖，安装基础 arm，省略 `kinetix` extra。`linkerbot-arm-ros2-sdk` 的节点同样默认使用 `CANTransport`，沿用现有 PP 控制调用；这不增加 ROS2 的 MIT/CSP Topic 或 Service。
 
 ## 通道共享
 
