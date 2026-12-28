@@ -1,6 +1,6 @@
 # LinkerBot Arm Python SDK
 
-English | [简体中文](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/README_zh.md)
+English | [简体中文](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/2.1.0/README_zh.md)
 
 All five models use the same native CAN transport without additional configuration.
 Python constructors, commands and polling APIs stay the same.
@@ -83,7 +83,7 @@ P7 `move_j()` and `move_p()` use host-side joint acceleration/deceleration profi
 External `_set_angles()` commands are velocity- and acceleration-limited: the first cycle holds
 feedback positions, and periodic input is required to approach the target. `blocking=False`
 still sends the complete host trajectory synchronously. A7lite software stops remain latched
-until explicit `enable()` or successful PP `home()` recovery; cancellation or failure keeps the stop.
+until `resume()` succeeds. Re-enabling does not clear a stop. Resume before calling `home()`.
 PP/CSP hold zero speed limits and replace pending targets with cached feedback; MIT holds use
 at least Kp=20 and Kd=1. These commands do not confirm a physical stop.
 `close()` waits for motion parameter restoration before closing CAN and does not disable motors.

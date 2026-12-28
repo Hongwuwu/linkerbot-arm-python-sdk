@@ -2,17 +2,28 @@
 
 ## [Unreleased]
 
-- Check native per-axis MIT support before opening A7 Lite, without blocking other models on older Transport builds. Type 24 reports for other masters update measurements without changing drive status.
-- H75 Pro uses drive zero on all seven joints. Pass `motor_zero_turns` explicitly for systems that still need software compensation. An explicit PP enable, drive profiles and alarm reset are available with the paired native build; CSP remains the default.
-- Add explicit H75 Pro drive-zero calibration with readback. Successful calibration clears the session's software offsets and preserves its gear ratios.
-- Require native H75 Pro control revision 2 before connecting. Report `stop_unconfirmed` after an unresolved stop.
-- Use native mode checks during concurrent diagnostics and retime delayed MoveJ samples within the original motion limits.
-- Verify PP and P-T-M readback before enabling A7/P7 axes. Do not reconfigure or re-enable already active drives.
-- H75 Pro verifies every axis before holding, monitors mode replies during trajectories and stops on transient mode changes. A stop invalidates calls still preparing their inputs, including after resume.
-- H75 Pro preserves unconfirmed shutdown for a retry and isolates snapshot waits from motion admission. Planning deadline expiry raises `TimeoutError`. An emergency stop relocks manually released brakes when all drives are disabled.
-- Require confirmed disable before A7/P7 zeroing. On a hard enable error, undo only new attempts and report any unconfirmed recovery.
-- H75 Pro exposes queued position echoes without extra queries and retains asynchronous failures after close. Direct targets include admission and status reads in their age; joint profiles honor URDF speeds.
-- Require Transport >=2.1.0,<3. Check public wheel contents separately from native execution in trusted builds.
+## [2.1.0] - 2026-12-28
+
+### Added
+
+- Add `H75Pro` for left and right arms, with both URDFs, seven-axis feedback, diagnostics, brake control, alarm reset, MoveJ and MoveL. CSP is the default; use `enable(mode=ControlMode.PP)` for drive-side profiles.
+- Add H75 Pro drive-zero calibration with readback. A successful `calibrate_zero()` clears the session's software offsets and keeps its gear ratios. Use `home()` to move to zero instead.
+
+### Changed
+
+- Verify PP and P-T-M mode readback before enabling A7 and P7 axes. Skip drives already active in the requested mode. Require confirmed disable before drive zeroing.
+- H75 Pro checks all axes before holding and stops on transient mode changes, including during concurrent diagnostics. A stop invalidates pending targets even after `resume()`. If a stop remains unconfirmed, check for `stop_unconfirmed` and confirm `disable()` before resuming.
+- H75 Pro respects URDF speed limits when retiming MoveJ, counts admission and status checks toward target age, and raises `TimeoutError` when planning exceeds its deadline.
+
+### Fixed
+
+- Use the correct A7lite per-axis MIT ranges for single-joint holds and batch commands. Type 24 reports for another master update measurements without overwriting drive status.
+- On a hard enable failure, roll back only newly attempted drives and report unconfirmed recovery. Preserve asynchronous motion failures after close.
+
+### Migration
+
+- Install the full `linkerbot-transport[can]>=2.1.0,<3` wheel. The existing `linkerbot-arm[kinetix]` install command includes Transport and Pinocchio.
+- Discovery cannot distinguish H75 Pro from H75 and still opens H75 by default. For a known Pro, use `H75Pro(candidate.side, candidate.channel)` explicitly. All seven joints use drive zero by default; pass `motor_zero_turns` if the installation needs software offsets.
 
 ## [2.0.0] - 2026-12-26
 

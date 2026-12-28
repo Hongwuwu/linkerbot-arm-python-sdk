@@ -1,6 +1,6 @@
 # LinkerBot Arm Python SDK
 
-[English](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/README.md) | 简体中文
+[English](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/2.1.0/README.md) | 简体中文
 
 用于 **A7、A7lite、P7、H75、H75 Pro** 机械臂的 Python SDK，支持关节控制、状态读取和正逆运动学。
 A7lite 支持 MIT/CSP、逐关节模式与混合控制，见 [控制模式](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/zh/src/reference/a7lite/README.md#控制模式)。
@@ -67,7 +67,7 @@ A7 和 P7 的 `enable()` 逐轴读取模式，已使能且模式匹配的轴不�
 
 P7 的 `move_j()` / `move_p()` 使用主机关节加减速轨迹；外部 `_set_angles()` 自动限速、限加速度，
 首次调用保持反馈位置，需要持续周期输入才能趋向目标。`blocking=False` 仍同步发送整段轨迹。
-A7lite 软件停止持续锁存，显式 `enable()` 或成功完成 PP `home()` 后才恢复。
+A7lite 软件停止持续锁存，须显式调用 `resume()` 并成功后才能恢复。重新使能不会解除停止，调用 `home()` 前需先恢复。
 `close()` 等待运动参数恢复后关闭 CAN，不自动失能。具体兼容变化见[迁移说明](https://github.com/linker-bot/linkerbot-arm-python-sdk/blob/main/docs/MIGRATION.md#运动与停止行为)。
 
 H75 支持 PP/CSP 与前两关节抱闸，电流通过 `get_currents()` 返回，扭矩暂不可用。
