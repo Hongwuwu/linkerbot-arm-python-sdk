@@ -1,4 +1,4 @@
-"""Check packaged Python and robot descriptions without private bindings."""
+"""Check packaged Python and robot descriptions without importing the SDK."""
 
 import sys
 from pathlib import Path
