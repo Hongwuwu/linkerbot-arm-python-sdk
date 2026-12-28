@@ -1,6 +1,6 @@
 # Feedback freshness
 
-Use `get_snapshot()` and `wait_for_snapshot()` on A7, A7 Lite, P7 and H75.
+Use `get_snapshot()` and `wait_for_snapshot()` on A7, A7 Lite, P7, H75 and H75 Pro.
 These methods read the SDK cache without sending CAN frames. Per-field timing
 remains internal to driver health and recovery.
 
@@ -33,7 +33,11 @@ Choose the age threshold above the slowest configured feedback period and
 expected scheduling delay; 0.5 seconds is the ROS2 default, not a hardware latency
 guarantee. A7's default torque period is 50 ms; P7 V2's heartbeat period is 200 ms.
 
-`get_angles()`, `get_velocities()`, `get_torques()` and `get_state()` retain their
+On H75 Pro, `get_angles()`, `get_velocities()` and `get_currents()` issue CAN reads.
+Use the snapshot methods above for cached feedback. `get_torques()` raises
+`StateError` because the current-to-torque conversion is unavailable.
+
+On existing models, `get_angles()`, `get_velocities()`, `get_torques()` and `get_state()` retain their
 existing signatures and cache semantics. They do not enforce freshness and may
 return old values after close. Their historical Unix `timestamp` fields are
 unchanged; do not mix them with the new monotonic times. `get_state()` also
@@ -47,7 +51,7 @@ for `JointState.header.stamp` semantics.
 
 ## Complete samples for streaming consumers
 
-The Hand SDK-style cache reader is available on all four arms. Call it from
+The cache reader is available on all five models. Call it from
 a consumer thread when waiting is appropriate:
 
 ```python
@@ -73,7 +77,7 @@ the latest complete sample. Closing the connection or a bus fault wakes waiters
 with a disconnected revision; create a new arm instance to reconnect.
 
 `ArmSnapshot` is immutable. Its angle, speed and torque tuples are in rad,
-rad/s and N·m, respectively; H75 provides `currents` in A and leaves
+rad/s and N·m, respectively; H75 and H75 Pro provide `currents` in A and leave
 `torques` as `None`. The single `captured_at` value is the oldest included
 host monotonic reception time in seconds. It is not the wall clock or a
 synchronized seven-axis sample time.

@@ -31,13 +31,13 @@ loader 优先使用可导入的 `linkerbot_arm`，随后查找 `LINKERBOT_ARM_SR
 export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 ```
 
-变量也接受仓库根目录，但不会覆盖已可导入的 SDK；变更后重启进程。它们不加载旧聚合包的 `linkerbot` 命名空间。节点在打开 CAN 前检查 `home_cancellable` 和 `wait_for_snapshot` 能力。
+变量也接受仓库根目录，但不会覆盖已可导入的 SDK；变更后重启进程。它们不加载旧聚合包的 `linkerbot` 命名空间。节点在打开 CAN 前检查所选型号需要的 SDK 接口。
 
 内置 CAN 统一使用原生后端，无需额外配置。故障后不会自动恢复运动。详见[通信后端](TRANSPORT.md)。
 
 ## 调用与响应
 
-- 流式目标：`ArmNode → LinkerBotSDKAdapter.set_angles → SDK._set_angles`，保留 PP 调用链及 `None` 返回值。成功表示队列准入，不确认电机执行。
+- 流式目标：`ArmNode → LinkerBotSDKAdapter.set_angles → SDK.set_angles`。成功表示队列准入，不确认电机执行。
 - 使能、失能、速度和模式配置等待物理发送回执，失败向调用者传播；回执表示 backend 接受发送，不是电机执行确认。
 - ROS2 的速度配置使用后台生命周期 worker，保留最新合法待发目标并按年龄丢弃过期目标，不阻塞单线程执行器。
 - P7 流式目标受 SDK 速度/加速度限幅，首帧保持测量位置，需要连续输入；SDK 主机轨迹期间拒绝并行外部目标。
@@ -47,7 +47,7 @@ export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 
 ## 可取消回零
 
-`home_cancellable(cancel_event: threading.Event) -> None` 由任务线程调用。停止方设置事件，再调用 `emergency_stop()` 或 `disable()`，随后等待任务退出。事件本身只取消软件等待和新目标提交，不自行发送硬件停止命令，也不撤回已进入 FIFO 的帧。
+H75 Pro 的 ROS 2 回零服务向七轴零位执行 MoveJ，并等待完成。其余型号由任务线程调用 `home_cancellable(cancel_event: threading.Event) -> None`。停止方设置事件，再调用 `emergency_stop()` 或 `disable()`，随后等待任务退出。事件本身只取消软件等待和新目标提交，不自行发送硬件停止命令，也不撤回已进入 FIFO 的帧。
 
 旧 `home(blocking=...)`、`move_j(..., blocking=...)` 保持兼容。P7 的 `blocking=False` 仍同步发送整段主机轨迹，只省略末次等待。软件停止不能替代硬件急停。
 
@@ -55,9 +55,9 @@ export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 
 ROS 2 收到新的完整七轴快照时发布 JointState。独立健康检查报告缺失或过期字段，并在已使能时请求软件停止。反馈恢复后可继续发布，运动仍需显式恢复。
 
-SDK 快照保留最早的主机接收时刻；重复读取缓存不刷新接收时间。ROS 2 消息时间戳的时钟域以[适配器的反馈文档](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/feedback.md)为准。数组接口 `get_angles()` / `get_velocities()` / `get_torques()` 仍保留缓存读取，但不保证新鲜度。详见[反馈接口](FEEDBACK.md)。
+SDK 快照保留最早的主机接收时刻；重复读取缓存不刷新接收时间。ROS 2 消息时间戳的时钟域以[适配器的反馈文档](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/feedback.md)为准。H75 和 H75 Pro 以电流检查反馈完整性，ROS 2 的 `effort` 为空。H75 Pro 的 `get_angles()` 会主动查询，读取缓存请用 `get_snapshot()`。详见[反馈接口](FEEDBACK.md)。
 
-ROS2 环境检查脚本会验证 ROS 导入、SDK 能力和六个 URDF FK，不创建设备或打开 CAN：
+ROS2 环境检查脚本会验证 ROS 导入、SDK 能力和十份 URDF 的正运动学，不创建设备或打开 CAN：
 
 ```bash
 python /path/to/linkerbot-arm-ros2-sdk/scripts/check_ros_environment.py
@@ -66,4 +66,4 @@ python -m pip check
 
 ## 接入范围
 
-当前 ROS2 适配器不支持 H75，也未提供 MIT/CSP 话题或服务。独立标定与生命周期工具仅支持 A7 / A7 Lite。Humble/Jazzy 的 Docker 软件验证不代替真实 CAN、运动、停止和标定验证。
+H75 系列共用协议，自动发现统一返回 H75。连接 Pro 时关闭自动发现，显式指定 `arm_type: h75_pro`。两款在 ROS 2 中均使用 PP 速度管理。独立标定与生命周期工具仅支持 A7 / A7 Lite。Humble/Jazzy 的 Docker 软件验证不代替真实 CAN、运动、停止和标定验证。

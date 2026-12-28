@@ -31,13 +31,13 @@ The loader first uses importable `linkerbot_arm`, then checks `LINKERBOT_ARM_SRC
 export LINKERBOT_ARM_SRC=/absolute/path/to/linkerbot-arm-python-sdk/src
 ```
 
-The repository root is also accepted, but source variables do not override an importable SDK. Restart after changing the source. The loader does not use the old aggregate `linkerbot` namespace. The node checks `home_cancellable` and `wait_for_snapshot` before opening CAN.
+The repository root is also accepted, but source variables do not override an importable SDK. Restart after changing the source. The loader does not use the old aggregate `linkerbot` namespace. The node checks the SDK methods required by the selected model before opening CAN.
 
 Built-in CAN uses the native transport without additional configuration. Motion does not automatically resume after faults. See [Communication and Recovery](../TRANSPORT.md).
 
 ## Calls and Responses
 
-- Streaming targets follow `ArmNode → LinkerBotSDKAdapter.set_angles → SDK._set_angles`, preserving PP control and the `None` return value. Success means queue admission, not motor execution.
+- Streaming targets follow `ArmNode → LinkerBotSDKAdapter.set_angles → SDK.set_angles`. Success means queue admission, not motor execution.
 - Enable, disable, speed, and mode configuration wait for physical send receipts and propagate failure. A receipt means the backend accepted the send, not that the motor executed it.
 - ROS2 configures speed in a lifecycle worker, retains the latest valid pending target, and drops stale targets without blocking the single-threaded executor.
 - P7 streaming applies SDK velocity/acceleration limits. The first frame holds measured position and repeated input is required. External targets are rejected during SDK host trajectories.
@@ -47,7 +47,7 @@ While ordinary lifecycle tasks are busy, other ordinary services fail and stream
 
 ## Cancellable Homing
 
-A task thread calls `home_cancellable(cancel_event: threading.Event) -> None`. The stopping caller sets the event, calls `emergency_stop()` or `disable()`, then waits for the task to exit. The event alone cancels software waits and new target submission; it does not send hardware stop commands or retract frames already admitted to FIFO.
+For H75 Pro, the ROS 2 home service starts a seven-axis MoveJ to zero and waits for completion. For the other models a task thread calls `home_cancellable(cancel_event: threading.Event) -> None`. The stopping caller sets the event, calls `emergency_stop()` or `disable()`, then waits for the task to exit. The event alone cancels software waits and new target submission; it does not send hardware stop commands or retract frames already admitted to FIFO.
 
 Existing `home(blocking=...)` and `move_j(..., blocking=...)` remain compatible. P7's `blocking=False` still sends the full host trajectory synchronously, skipping only the final wait. Software stop does not replace a hardware emergency stop.
 
@@ -55,9 +55,9 @@ Existing `home(blocking=...)` and `move_j(..., blocking=...)` remain compatible.
 
 ROS 2 publishes when a new complete seven-joint snapshot arrives. A separate monitor reports stale or missing fields; it requests a software stop if enabled. No old samples are republished.
 
-The SDK snapshot retains the oldest host reception time; rereading the cache does not change it. See the [ROS 2 adapter's feedback documentation](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/feedback.md) for the message timestamp's clock domain. `get_angles()` / `get_velocities()` / `get_torques()` remain cached array interfaces without freshness guarantees. See [Feedback API](../FEEDBACK.md).
+The SDK snapshot retains the oldest host reception time; rereading the cache does not change it. See the [ROS 2 adapter's feedback documentation](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/feedback.md) for the message timestamp's clock domain. Both H75 models use current for freshness and leave ROS 2 `effort` empty. On H75 Pro, `get_angles()` queries the drives. Use `get_snapshot()` to read the cache. See [Feedback API](../FEEDBACK.md).
 
-The ROS2 environment script verifies ROS imports, SDK capabilities, and all six URDF FKs without constructing a device or opening CAN:
+The ROS2 environment script verifies ROS imports, SDK capabilities, and forward kinematics on all ten URDFs without constructing a device or opening CAN:
 
 ```bash
 python /path/to/linkerbot-arm-ros2-sdk/scripts/check_ros_environment.py
@@ -66,4 +66,4 @@ python -m pip check
 
 ## Integration Scope
 
-The current ROS2 adapter does not support H75 or expose MIT/CSP topics or services. Standalone calibration and lifecycle tools support only A7 / A7 Lite. Humble/Jazzy Docker checks do not replace real CAN, motion, stopping, or calibration validation.
+Discovery reports H75 for both H75 variants because they share a protocol. Disable discovery and set `arm_type: h75_pro` for a Pro. ROS 2 uses PP speed management on both models. Standalone calibration and lifecycle tools support only A7 / A7 Lite. Humble/Jazzy Docker checks do not replace real CAN, motion, stopping, or calibration validation.
