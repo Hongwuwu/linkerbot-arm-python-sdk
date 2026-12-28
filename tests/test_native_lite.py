@@ -6,7 +6,9 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from queue import Queue
+from unittest.mock import Mock
 
 import can
 import pytest
@@ -36,16 +38,51 @@ def channel(monkeypatch):
     return f"lite-codec-{uuid.uuid4().hex}"
 
 
-def feedback(mid, *, kind=2, fault=0, destination=0xFD):
+def feedback(mid, *, kind=2, state=2, fault=0, destination=0xFD):
     return can.Message(
         arbitration_id=(kind << 24)
-        | (2 << 22)
+        | (state << 22)
         | (fault << 16)
         | (mid << 8)
         | destination,
         is_extended_id=True,
         data=struct.pack(">HHHH", 32000 + mid, 0, 65535, 300),
     )
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_other_master_reports_only_update_measurements(channel, managed):
+    with (
+        VirtualBus(channel=channel) as peer,
+        (
+            ManagedCANDispatcher(channel, "virtual", "a7_lite", "right")
+            if managed
+            else nullcontext(Mock())
+        ) as dispatcher,
+    ):
+        motor = A7liteMotor(51, dispatcher)
+        send = peer.send if managed else dispatcher.subscribe.call_args.args[0]
+        observed = Queue()
+
+        def observe(motor):
+            observed.put((motor.velocity.velocity, motor._enabled, motor._fault_code))
+
+        motor._snapshot_received = observe
+        send(feedback(51, state=0, fault=3))
+        assert observed.get(timeout=1) == (-20.0, False, 3)
+        status = motor._drive_status
+        sample = motor._enable_feedback
+        type2 = motor._type2_sample
+        report = feedback(51, kind=24, destination=0)
+        report.data[2:4] = b"\xff\xff"
+        send(report)
+        assert observed.get(timeout=1) == (20.0, False, 3)
+        assert motor._drive_status == status and motor._enable_feedback is sample
+        assert motor._type2_sample == type2
+
+        send(feedback(51, kind=24))
+        assert observed.get(timeout=1) == (-20.0, True, 0)
+        assert motor._type2_sample == type2
 
 
 @pytest.mark.parametrize("side,first", [("left", 61), ("right", 51)])
@@ -205,8 +242,16 @@ def test_lite_snapshot_and_checked_position_batch(channel, monkeypatch):
         assert first.angles == tuple(
             (32000 + mid) / 65535 * 25.14 - 12.57 for mid in range(51, 58)
         )
-        assert first.measured_speeds == (-33.0,) * 7
-        assert first.torques == (14.0,) * 7
+        assert first.measured_speeds == (
+            -20.0,
+            -20.0,
+            -44.0,
+            -50.0,
+            -33.0,
+            -33.0,
+            -33.0,
+        )
+        assert first.torques == (60.0, 60.0, 17.0, 36.0, 14.0, 14.0, 14.0)
         assert all(m.temperature.temperature == 30 for m in arm._motors)
         assert arm._native_feedback.snapshot()[1] == first.captured_at
 
@@ -564,6 +609,23 @@ def test_native_lite_rollback_sends_all_queries_and_retries_only_missing(
         assert not arm._enable_rollback_pending
 
 
+def test_single_motor_and_stop_hold_follow_shifted_route(channel, monkeypatch):
+    with ManagedCANDispatcher(channel, "virtual", "a7_lite", "left") as dispatcher:
+        # Emulate the route map of the offset +4 layout; no physical I/O.
+        monkeypatch.setattr(
+            dispatcher, "_axis_indices", {(65 + i) << 8: i for i in range(7)}
+        )
+        motor = A7liteMotor(65, dispatcher)
+        cmd = motor._prepare_mit(0, 20, 5000, 100, 60).message
+        assert cmd.arbitration_id == 0x01FFFF41
+        assert cmd.data == bytes.fromhex("7fffffffffffffff")
+        hold = A7lite.__new__(A7lite)._prepare_mit_hold(motor, 0).message
+        assert hold.arbitration_id == 0x017FFF41
+        assert hold.data == bytes.fromhex("7fff7fff0106028f")  # J1, not J5
+        with pytest.raises(ValidationError, match="velocity"):
+            motor._prepare_mit(0, 21, 20, 1)
+
+
 def test_native_mixed_batch_checks_all_axes_before_submission(channel):
     with (
         VirtualBus(channel=channel) as peer,
@@ -658,8 +720,10 @@ def test_lite_raw_subscriber_and_register_read_share_one_route(channel, monkeypa
 
         assert dispatcher._feedback_handlers is not None
         peer.send(feedback(51, destination=0))  # Wrong master.
-        peer.send(feedback(51))
         read_mode()
+        # The register observer can finish ahead of the primary reader.
+        # A trailing Type 2 fences both replies before changing subscribers.
+        peer.send(feedback(51))
         expect_type2(1)
 
         raw = Queue()
@@ -679,7 +743,7 @@ def test_lite_raw_subscriber_and_register_read_share_one_route(channel, monkeypa
 
         dispatcher.unsubscribe(raw.put_nowait)
         assert dispatcher._feedback_handlers is not None
-        peer.send(feedback(51))
         read_mode()
+        peer.send(feedback(51))
         expect_type2(3)
         assert raw.empty()

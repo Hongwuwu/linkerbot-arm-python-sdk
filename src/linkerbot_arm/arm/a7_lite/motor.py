@@ -141,10 +141,13 @@ class A7liteMotor(_MotorEnableFeedback):
     }
 
     def __init__(self, id: int, dispatcher: CANMessageDispatcher) -> None:
+        protocol.require_lite_codec()
         self._feedback = JointFeedback()
         self._snapshot_received = None
         self._type2_sample: tuple[int, float | None] = (0, None)
         self._drive_status: tuple[float, int, int] | None = None
+        self._enabled: bool | None = None
+        self._fault_code: int | None = None
         self._id = id
         self._enable_query_lock = threading.Lock()
         self._init_enable_feedback()
@@ -383,9 +386,20 @@ class A7liteMotor(_MotorEnableFeedback):
         )
 
     def _prepare_mit(self, position, velocity, kp, kd, torque=0.0) -> PreparedTarget:
-        arbitration_id, data = protocol.checked(
-            protocol.native.mit, self._id, position, velocity, kp, kd, torque
-        )
+        fields = (position, velocity, kp, kd, torque)
+        if self._lite_state is None:
+            arbitration_id, data = protocol.checked(
+                protocol.native.mit, self._id, *fields
+            )
+        else:
+            # Single-axis holds must use the same joint as the native batch,
+            # even when a shifted ID coincides with another standard joint.
+            axis = self._dispatcher._axis_for_drive(self._id, "a7lite", extended=True)
+            if axis is None:
+                raise StateError("Motor is not on this A7 Lite route")
+            arbitration_id, data = protocol.checked(
+                protocol.native.mit_axis, self._id, axis, fields
+            )
         msg = can.Message(
             arbitration_id=arbitration_id,
             data=data,
@@ -570,8 +584,6 @@ class A7liteMotor(_MotorEnableFeedback):
 
     def _apply_feedback(self, arb_id, received, sample):
         state, fault, angle, velocity, torque, temperature, type2_count = sample
-        self._enabled = state == 2
-        self._fault_code = fault
         now = time.time()
         self._angle = AngleState(angle=angle, timestamp=now)
         self._velocity = VelocityState(velocity=velocity, timestamp=now)
@@ -586,19 +598,22 @@ class A7liteMotor(_MotorEnableFeedback):
             velocity_received_at=received,
             torque_received_at=received,
         )
-        if (notify := self._snapshot_received) is not None:
-            notify(self)
-        if arb_id >> 24 == CommType.Type2:
-            # Publish the sequence and receive time together for the poll worker.
-            self._type2_sample = (type2_count, received)
+        # A Type 24 report for another master carries measurements only.
         if (arb_id & 0xFF) == _MASTER_ID:
-            self._drive_status = (received, state, self._fault_code)
+            self._enabled = state == 2
+            self._fault_code = fault
+            self._drive_status = (received, state, fault)
+            if arb_id >> 24 == CommType.Type2:
+                # Publish the sequence and receive time together for the poll worker.
+                self._type2_sample = (type2_count, received)
             self._publish_enable_feedback(
                 JointEnableState(
                     self._id,
                     state == 2 if state in (0, 2) else None,
                     received,
-                    self._fault_code,
+                    fault,
                     None if state in (0, 2) else f"Unsupported drive state {state}",
                 )
             )
+        if (notify := self._snapshot_received) is not None:
+            notify(self)

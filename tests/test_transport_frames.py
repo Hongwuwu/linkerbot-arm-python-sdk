@@ -154,8 +154,8 @@ def test_motor_control_frames_and_feedback(
             )
         )
         assert motor.angle.angle == pytest.approx(12.57)
-        assert motor.velocity.velocity == 33.0
-        assert motor.torque.torque == 14.0
+        assert motor.velocity.velocity == 20.0
+        assert motor.torque.torque == 60.0
         assert motor.temperature.temperature == 30.0
     else:
         feedback(
@@ -210,7 +210,7 @@ def test_mit_csp_and_run_mode_keep_wire_bytes(link, cls):
     mit.set_mit(0.0, 0.0, 20.0, 1.0, 0.0)
     frame = receive()
     assert frame.arbitration_id == 0x017FFF3D
-    assert bytes(frame.data) == bytes.fromhex("7fff7fff0a3d3333")
+    assert bytes(frame.data) == bytes.fromhex("7fff7fff0106028f")
     csp.set_limit_spd(0.5)
     frame = receive()
     assert frame.arbitration_id == 0x1200FD3E
