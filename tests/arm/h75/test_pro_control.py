@@ -23,6 +23,8 @@ from linkerbot_arm import (
     ValidationError,
 )
 
+pytestmark = pytest.mark.usefixtures("native_cycle_timer")
+
 
 @contextmanager
 def drive_bus(side, start, *, acknowledge_targets, reply=None, channel=None):

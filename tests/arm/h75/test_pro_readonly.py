@@ -12,6 +12,8 @@ import pytest
 from linkerbot_arm import ArmSnapshot, H75Pro, PollingPlan, TimeoutError
 from linkerbot_arm.exceptions import CANError, StateError
 
+pytestmark = pytest.mark.usefixtures("native_cycle_timer")
+
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_missing_native_pro_support_fails_before_opening_can(monkeypatch, partial):
