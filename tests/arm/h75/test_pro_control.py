@@ -771,15 +771,29 @@ def test_pro_movel_first_target_is_limited_from_measured_start():
 
 def test_pro_final_target_rejected_while_diagnostics_owns_reader(monkeypatch):
     pytest.importorskip("pinocchio")
+    from concurrent.futures import Future
+
     from linkerbot_transport.native import _VirtualDriver
 
     channel = f"pro-final-{uuid4()}"
     start = [0.2, 0.3, 0.2, -0.3, 0.2, -0.2, 0.15]
+    depth = Future()
     blocked, release, restored = threading.Event(), threading.Event(), threading.Event()
     write, read = _VirtualDriver.write, _VirtualDriver.read
 
+    def diagnose():
+        depth.set_result(arm.get_motion_health().queue.pending_fifo)
+        return arm.get_diagnostics()
+
     def delay(driver, motor, extended, data):
-        if motor == 61 and data == b"\x53":
+        if motor == 67 and data[0] == 0x0A and not blocked.is_set():
+            # Hold the first waypoint until diagnostics has queued its seven
+            # reads, even if starting the worker takes longer than a tick.
+            expected = depth.result(timeout=1) + 7
+            while arm.get_motion_health().queue.pending_fifo < expected:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        if motor == 61 and data == b"\x2b" and depth.done():
             blocked.set()
             assert release.wait(2)
         return write(driver, motor, extended, data)
@@ -811,11 +825,17 @@ def test_pro_final_target_rejected_while_diagnostics_owns_reader(monkeypatch):
         writes.clear()
         monkeypatch.setattr(_VirtualDriver, "write", delay)
         monkeypatch.setattr(_VirtualDriver, "read", trace)
+        accepted = arm.get_motion_health().queue.accepted
         arm.move_j(start[:-1] + [0.1504], blocking=False, max_velocity=0.1)
         assert sent.wait(2)
-        diagnosis = calls.submit(arm.get_diagnostics)
+        deadline = time.monotonic() + 1
+        diagnosis = calls.submit(diagnose)
         try:
             assert blocked.wait(1)
+            # The final waypoint must be pending behind the diagnostic batch.
+            while arm.get_motion_health().queue.accepted < accepted + 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
             for mode in (6, 3):
                 peer.send(
                     can.Message(
@@ -823,7 +843,8 @@ def test_pro_final_target_rejected_while_diagnostics_owns_reader(monkeypatch):
                     )
                 )
             assert restored.wait(1)
-            time.sleep(0.04)  # Span the final 25 ms tick with the reader occupied.
+            with pytest.raises(CANError, match="interrupted by stop"):
+                diagnosis.result(timeout=max(0, deadline - time.monotonic()))
         finally:
             release.set()
         with pytest.raises(CANError, match="axis 67"):
