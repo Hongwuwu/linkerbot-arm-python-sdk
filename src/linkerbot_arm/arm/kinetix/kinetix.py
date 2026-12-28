@@ -129,7 +129,7 @@ class ArmKinetix:
     @classmethod
     def from_builtin(
         cls,
-        arm_type: Literal["a7_lite", "a7", "p7", "h75"],
+        arm_type: Literal["a7_lite", "a7", "p7", "h75", "h75_pro"],
         side: Literal["left", "right"],
         *,
         tcp_offset: list[float] = [0.0, 0.0, 0.0],
@@ -272,8 +272,9 @@ class ArmKinetix:
     ) -> IKResult:
         """Solve IK and wrap the outcome in an :class:`IKResult`.
 
-        Unlike :meth:`inverse_kinematics` this method never raises.
-        Solver failures are captured in ``IKResult.error``.
+        Solver non-convergence is reported in ``IKResult.error``. Invalid
+        inputs (for example, a wrong joint count or an out-of-range tolerance)
+        still raise the same exceptions as :meth:`inverse_kinematics`.
 
         Args:
             pose: Desired TCP pose.

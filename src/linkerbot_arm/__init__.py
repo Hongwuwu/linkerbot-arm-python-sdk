@@ -22,7 +22,7 @@ from .polling import PollingPlan
 from .snapshot import ArmSnapshot
 
 if TYPE_CHECKING:  # pragma: no cover - import-time only for static checkers
-    from .arm import A7, H75, P7, A7lite, ControlMode, Pose
+    from .arm import A7, H75, P7, A7lite, ControlMode, H75Pro, Pose
     from .discovery import (
         DiscoveryCandidate,
         DiscoveryConfig,
@@ -37,6 +37,7 @@ if TYPE_CHECKING:  # pragma: no cover - import-time only for static checkers
 # at the top level without forcing eager import of its subpackage.
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "H75": ("linkerbot_arm.arm", "H75"),
+    "H75Pro": ("linkerbot_arm.arm", "H75Pro"),
     "A7": ("linkerbot_arm.arm", "A7"),
     "P7": ("linkerbot_arm.arm", "P7"),
     "A7lite": ("linkerbot_arm.arm", "A7lite"),
@@ -78,6 +79,7 @@ __all__ = [  # noqa: RUF022 - preserve the original export order
     "ValidationError",
     "StateError",
     "H75",
+    "H75Pro",
     "A7",
     "P7",
     "A7lite",

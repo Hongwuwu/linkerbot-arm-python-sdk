@@ -1,0 +1,229 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="h75_pro_left">
+  <!-- Derived from 7axis_two_Narm.urdf; CAD geometry retained. Web edits persist in this file. -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="-1.5784E-13 7.2716E-06 9.5551E-13" rpy="0 0 0" />
+      <mass value="4.1124" />
+      <inertia ixx="0.0051385" ixy="-1.2039E-14" ixz="2.8782E-07" iyy="0.0051315" iyz="1.2003E-14" izz="0.0048656" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/base_link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint1_Link">
+    <inertial>
+      <origin xyz="-0.00131 -3.6542E-05 0.063604" rpy="0 0 0" />
+      <mass value="2.2476" />
+      <inertia ixx="0.0028508" ixy="1.8505E-07" ixz="-9.8876E-06" iyy="0.0023153" iyz="1.9375E-07" izz="0.0022045" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint1_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint1_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint2_Link">
+    <inertial>
+      <origin xyz="-0.10619 5.5371E-05 0.03918" rpy="0 0 0" />
+      <mass value="2.1979" />
+      <inertia ixx="0.0029839" ixy="2.1121E-07" ixz="0.00067196" iyy="0.004791" iyz="-2.3692E-07" izz="0.0048724" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint2_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint2_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint3_Link">
+    <inertial>
+      <origin xyz="-0.0021027 0.015818 0.10054" rpy="0 0 0" />
+      <mass value="2.133" />
+      <inertia ixx="0.002908" ixy="1.1957E-05" ixz="4.0278E-05" iyy="0.0027899" iyz="-0.00013692" izz="0.0023987" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint3_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint3_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint4_Link">
+    <inertial>
+      <origin xyz="-0.086858 0.015136 0.027281" rpy="0 0 0" />
+      <mass value="1.2281" />
+      <inertia ixx="0.0011066" ixy="0.00013263" ixz="0.00029406" iyy="0.0019272" iyz="-5.8996E-05" izz="0.0020446" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint4_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint4_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint5_Link">
+    <inertial>
+      <origin xyz="-0.0019603 0.00041616 0.062186" rpy="0 0 0" />
+      <mass value="1.1864" />
+      <inertia ixx="0.0017385" ixy="-1.8242E-05" ixz="8.1602E-05" iyy="0.0019992" iyz="-2.769E-05" izz="0.0011594" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint5_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint5_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint6_Link">
+    <inertial>
+      <origin xyz="3.9341E-05 0.0016523 0.046429" rpy="0 0 0" />
+      <mass value="0.85716" />
+      <inertia ixx="0.00054197" ixy="9.7538E-07" ixz="1.119E-07" iyy="0.0005023" iyz="2.0155E-06" izz="0.0005269" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint6_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.69804 0.69804 0.69804 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint6_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="Larm_joint7_Link">
+    <inertial>
+      <origin xyz="0.043703 -0.00011737 0.03397" rpy="0 0 0" />
+      <mass value="0.26089" />
+      <inertia ixx="0.00022727" ixy="8.7435E-07" ixz="-0.00010443" iyy="0.00044162" iyz="4.6677E-07" izz="0.00042485" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint7_Link.STL" />
+      </geometry>
+      <material name="">
+        <color rgba="0.89804 0.91765 0.92941 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://7axis_two_Narm/meshes/Larm_joint7_Link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="Larm_joint1" type="revolute">
+    <origin xyz="0 0 0" rpy="-3.1415853071795867 0 -3.1415853071795867" />
+    <parent link="base_link" />
+    <child link="Larm_joint1_Link" />
+    <axis xyz="-0 -0 1" />
+    <limit lower="-2.79" upper="2.79" effort="52" velocity="3.14" />
+  </joint>
+  <joint name="Larm_joint2" type="revolute">
+    <origin xyz="-0.041 0 0.065" rpy="1.5708000000011646 0.00079632679489094471 1.5707963297199687" />
+    <parent link="Larm_joint1_Link" />
+    <child link="Larm_joint2_Link" />
+    <axis xyz="-0 -0 -1" />
+    <limit lower="-0.27925268031909273" upper="3.1415926535897931" effort="52" velocity="3.14" />
+  </joint>
+  <joint name="Larm_joint3" type="revolute">
+    <origin xyz="-0.188 0 0.041" rpy="-1.5707926535897929 2.8910207561239076e-11 1.5707889803846897" />
+    <parent link="Larm_joint2_Link" />
+    <child link="Larm_joint3_Link" />
+    <axis xyz="0 0 1" />
+    <limit lower="-6.2831853071795862" upper="6.2831853071795862" effort="31" velocity="1.83" />
+  </joint>
+  <joint name="Larm_joint4" type="revolute">
+    <origin xyz="0.029 0.02 0.122" rpy="7.3464102066100878e-06 1.5707926535897934 -3.1415926535897931" />
+    <parent link="Larm_joint3_Link" />
+    <child link="Larm_joint4_Link" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-2.27" upper="0.52" effort="31" velocity="1.83" />
+  </joint>
+  <joint name="Larm_joint5" type="revolute">
+    <origin xyz="-0.153 0.02 0.029" rpy="7.3464102066100878e-06 1.5707926535897934 -3.1415926535897931" />
+    <parent link="Larm_joint4_Link" />
+    <child link="Larm_joint5_Link" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.79" upper="2.79" effort="10" velocity="3.14" />
+  </joint>
+  <joint name="Larm_joint6" type="revolute">
+    <origin xyz="0.046 0 0.146" rpy="7.3464102066100878e-06 1.5707926535897934 -3.1415926535897931" />
+    <parent link="Larm_joint5_Link" />
+    <child link="Larm_joint6_Link" />
+    <axis xyz="-0 -0 -1" />
+    <limit lower="-1.22" upper="1.22" effort="10" velocity="3.14" />
+  </joint>
+  <joint name="Larm_joint7" type="revolute">
+    <origin xyz="0 -0.03725 0.046" rpy="1.5707999999999998 0 3.1415853071795863" />
+    <parent link="Larm_joint6_Link" />
+    <child link="Larm_joint7_Link" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.22" upper="1.22" effort="10" velocity="3.14" />
+  </joint>
+</robot>

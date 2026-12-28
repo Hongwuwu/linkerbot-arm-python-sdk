@@ -42,6 +42,13 @@ class ArmSnapshot:
             and 0 <= (monotonic() if now is None else now) - stamp <= max_age_s
         )
 
+    def _disconnected(self) -> ArmSnapshot:
+        if not self.connected:
+            return self
+        return ArmSnapshot(
+            self.snapshot_sequence + 1, self.connection_generation, connected=False
+        )
+
 
 class _SnapshotStore:
     def __init__(self, arm):
@@ -139,11 +146,7 @@ class _SnapshotStore:
     def disconnect(self):
         with self.changed:
             if self.current.connected:
-                self.current = ArmSnapshot(
-                    self.current.snapshot_sequence + 1,
-                    self.current.connection_generation,
-                    connected=False,
-                )
+                self.current = self.current._disconnected()
                 self.changed.notify_all()
 
     def wait(self, previous, timeout):
@@ -181,17 +184,21 @@ class _ArmSnapshotMixin:
 
     def wait_for_snapshot(self, previous: ArmSnapshot, timeout: float) -> ArmSnapshot:
         """Wait for a new sample or disconnect; return current cache on timeout."""
-        if not isinstance(previous, ArmSnapshot):
-            raise ValidationError("previous must be an ArmSnapshot")
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not 0 <= timeout <= threading.TIMEOUT_MAX
-        ):
-            raise ValidationError("timeout must be a finite non-negative duration")
+        _validate_snapshot_wait(previous, timeout)
         return self._ensure_snapshot_store().wait(previous, timeout)
 
     def _disconnect_snapshots(self):
         store = self._snapshot_store
         if store is not None:
             store.disconnect()
+
+
+def _validate_snapshot_wait(previous: ArmSnapshot, timeout: float) -> None:
+    if not isinstance(previous, ArmSnapshot):
+        raise ValidationError("previous must be an ArmSnapshot")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 <= timeout <= threading.TIMEOUT_MAX
+    ):
+        raise ValidationError("timeout must be a finite non-negative duration")
