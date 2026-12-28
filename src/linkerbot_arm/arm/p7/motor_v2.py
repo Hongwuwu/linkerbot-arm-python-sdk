@@ -493,6 +493,13 @@ class MotorV2(_MotorEnableFeedback):
     # State machine
     # ------------------------------------------------------------------ #
 
+    _position_modes = {ControlMode.PP: _FLASH_MODE_PTM}
+
+    def _read_position_mode(self) -> int:
+        return protocol.read_integer(
+            self._read_flash_param(_FLASH_INDEX_CONTROL_MODE, 0.1)
+        )
+
     def set_control_mode(self, mode: ControlMode) -> None:
         """No-op for the V2 motor; control mode is Flash-persisted.
 

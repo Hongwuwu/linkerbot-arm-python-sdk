@@ -20,7 +20,11 @@ from linkerbot_arm.arm.a7.consts import (
 )
 from linkerbot_arm.arm.common import ControlMode, Pose, State
 from linkerbot_arm.arm.common._discovery import initialize_scalar
-from linkerbot_arm.arm.common._lifecycle import disable_position, enable_position
+from linkerbot_arm.arm.common._lifecycle import (
+    calibrate_position,
+    disable_position,
+    enable_position,
+)
 from linkerbot_arm.arm.common._linear_trajectory import check_line_rates, line_start
 from linkerbot_arm.arm.common._motion import (
     joint_duration,
@@ -371,9 +375,7 @@ class A7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             motor.set_velocity_ki(ki)
 
     def calibrate_zero(self) -> None:
-        self.reset_error()
-        for motor in self._motors:
-            motor.calibrate_zero()
+        calibrate_position(self)
 
     def forward_kinematics(self, angles: list[float]) -> Pose:
         return self._kx.forward_kinematics(angles)
