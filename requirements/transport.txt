@@ -1,2 +1,2 @@
 # Keep this optional standalone install in sync with pyproject.toml.
-linkerbot-transport[can]>=2.0.0,<3
+linkerbot-transport[can]>=2.1.0,<3
