@@ -1,6 +1,6 @@
 # CAN 接口
 
-A7、A7lite、P7 和 H75 使用经典 CAN，波特率为 **1 Mbps**。
+A7、A7lite、P7、H75 和 H75 Pro 使用经典 CAN，波特率为 **1 Mbps**。
 构造函数的 `interface_name` 指定接口，`interface_type` 选择 python-can 后端，默认 `socketcan`。
 
 ## Linux / SocketCAN
@@ -49,6 +49,8 @@ with A7("left", "can0") as left, A7("right", "can1") as right:
 ## 自动发现（Linux）
 
 `discover_arms()` 扫描已启用的 SocketCAN 接口，识别使用出厂关节 ID 的 A7、A7 Lite、P7 和 H75。
+H75 与 H75 Pro 的应答相同，扫描结果均为 `h75`，`candidate.create_arm()` 只创建标准 H75。
+已知是 Pro 时，改用 [`H75Pro(candidate.side, candidate.channel)`](h75/README.md#h75-pro)。
 扫描只读电机标识相关寄存器；不会启用 CAN 接口、修改波特率、使能电机或启动周期轮询。
 请先按上面的步骤准备接口；扫描时应停止所选接口上的其他控制应用。
 

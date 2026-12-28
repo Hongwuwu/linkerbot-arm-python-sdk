@@ -1,6 +1,6 @@
 # ROS2 Integration
 
-[linkerbot-arm-ros2-sdk](https://github.com/linker-bot/linkerbot-arm-ros2-sdk) connects `linkerbot_arm` to ROS2 for A7, A7 Lite, and P7. The ROS2 package remains `linker_arm_ros2`; the hand SDK and old aggregate SDK are unnecessary.
+[linkerbot-arm-ros2-sdk](https://github.com/linker-bot/linkerbot-arm-ros2-sdk) connects `linkerbot_arm` to ROS2 for A7, A7 Lite, P7, H75 and H75 Pro. The ROS2 package remains `linker_arm_ros2`; the hand SDK and old aggregate SDK are unnecessary.
 
 ## Installation and Environment
 
@@ -11,9 +11,9 @@
 
 Use the distribution's system Python, APT Pinocchio, and a venv with system packages. The ROS2 repository provides `constraints/ros-humble.txt` and `constraints/ros-jazzy.txt`, both using NumPy 1.26.4 and SciPy 1.13.1. Do not reuse another distribution's environment or build outputs.
 
-See the ROS2 [installation guide](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/INSTALLATION.md) for complete installation, or the [English developer preview](https://doc.linkerhub.work/sdk-doc/#/linkerbot-arm-ros2/docs/environment_setup.md?lang=en). Install the paired SDK commit selected by ROS2's `requirements/source-versions.txt`. Do not pair Arm 2.x with Transport 1.x. Use matching Arm and Transport 2.0.0 wheels for your ROS Python version as described in the [installation guide](../INSTALLATION.md).
+See the ROS2 [installation guide](https://github.com/linker-bot/linkerbot-arm-ros2-sdk/blob/main/docs/en/INSTALLATION.md) for complete installation, or the [English developer preview](https://doc.linkerhub.work/sdk-doc/#/linkerbot-arm-ros2/docs/environment_setup.md?lang=en). Install the paired SDK commit selected by ROS2's `requirements/source-versions.txt`. Do not pair Arm 2.x with Transport 1.x. Use matching Arm and Transport 2.1.0 wheels for your ROS Python version as described in the [installation guide](../INSTALLATION.md).
 
-With APT Pinocchio, install the base SDK without `[kinetix]`. APT provides the `pinocchio` module without PyPI `pin` distribution metadata. SDK construction requires Pinocchio even for joint-only control. The SDK's generic `constraints/ros2.txt` does not replace ROS2's distribution-specific profiles.
+With APT Pinocchio, install the base SDK without `[kinetix]`. APT provides the `pinocchio` module without PyPI `pin` distribution metadata. A7, A7 Lite, P7 and H75 load Pinocchio during construction. H75 Pro loads it when first using kinematics. The SDK's generic `constraints/ros2.txt` does not replace ROS2's distribution-specific profiles.
 
 ## Interpreter and SDK Source
 

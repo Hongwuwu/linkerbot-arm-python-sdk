@@ -1,6 +1,6 @@
 # CAN 通道与故障恢复
 
-A7、A7lite、P7、H75 统一使用 C++ Transport。构造函数、运动、状态和 `close()` 的调用方式不变。
+A7、A7lite、P7、H75 和 H75 Pro 统一使用 C++ Transport。已有型号的构造函数、运动、状态和 `close()` 的调用方式不变。
 
 ## 安装
 
@@ -91,7 +91,7 @@ arm.start_polling(PollingPlan(joint_state_hz=400, current_hz=50, temperature_hz=
 
 ## 整组目标与可选时延背压
 
-四款机械臂的 `set_angles()` 都先校验并编码全组目标，再立即返回。
+各型号的 `set_angles()` 在校验、编码和准入成功后返回，不等待关节到位。
 已开始发送的组正常完成；最多保留一个待发组，更新的目标可覆盖它。联合反馈周期不超过
 10 ms 时按轴使用现有反馈时隙；低频反馈或未启用轮询时，由发送线程连续派发一组七轴帧。
 这两种调度使用相同的覆盖规则。停止运动会取消未发送的位置目标，保留读取和配置。
@@ -110,6 +110,10 @@ print(health.queue.rejected_stale, health.queue.expired, health.last_error)
 arm.set_motion_queue_policy(max_target_age_s=None)  # 后续提交恢复容量策略
 ```
 
+- H75 Pro 的 `set_angles()` 和 `set_joint_angles()` 从调用开始计时。等待并发诊断、加载关节限位、
+  补查过期驱动状态和排队共用一次预算。准入前超时抛 `TimeoutError`，未入队的请求不计入
+  `accepted` 和 `expired`；入队后过期请查看 `get_motion_health()`。
+  默认 `None` 不设额外目标年龄上限，驱动状态仍须在有效期内。
 - 普通 FIFO 准入时，若队列或正在发送的工作已达预算，新的整组目标抛 arm `TimeoutError`；调用方应处理
   该异常和 `queue.Full`，暂停目标生产或降低提交速率，避免持续积累时延。
 - 已接纳、尚未开始发送的普通 FIFO 目标组若超过预算，整组失败且零帧发送。开始后不会因截止时间
@@ -166,6 +170,10 @@ A7 回复必须为对应 ID 的标准数据帧，DLC 与长度一致；短回复
 
 ## H75 接入
 
+H75 与 H75 Pro 的探测报文相同，自动发现默认返回 H75。Pro 需显式调用
+`H75Pro(side, interface_name)`，通过 C++ `ArmDevice` 管理七轴抱闸、标定和运动。
+下文 H75 的两轴抱闸、初始化与关闭行为仅适用于标准版，Pro 见 [H75 Pro 接口](zh/src/reference/h75/README.md#h75-pro)。
+
 H75 使用标准 CAN ID 路由，IQ24 协议由独立 H75Motor 编解码；不使用 A7 的浮点编码。
 七关节共用轮询线程和逐轴流式调度，沿用有界发现、回复匹配、关闭重试和运动取消。
 抱闸、CSP 和电流单位等型号差异见 [H75 reference](zh/src/reference/h75/README.md)。
@@ -200,6 +208,6 @@ H75 的 SocketCAN 发送间隔为 200 µs（原 300 µs），其他后端沿用 
 
 A7/A7 Lite/P7 stop admission is latched until explicit recovery. Stop cancels unstarted motion receipts within the original FIFO, preserving reads/configuration order; claimed batches drain before measured hold targets. Failures remain observable and do not deliberately disable motors. Stale positions cannot confirm a current-position hold. Required P7 watchdog holds use the replaced hold target only.
 
-`resume()` requires complete fresh feedback and known enabled/fault-free motor state. It never enables disabled motors, homes, or replays cancelled targets. Resume uses cached state and sends no drive commands. Supply a new target after resume. Requires paired transport source supporting `cancel_endpoint(..., receipts=...)`.
+`resume()` requires complete fresh feedback and known enabled/fault-free motor state. It never enables disabled motors, homes, or replays cancelled targets. A7/A7 Lite/P7 use cached state. H75 Pro also reads enable, mode and alarm registers and verifies the brake release record in C++. Supply a new target after resume. Requires paired transport source supporting `cancel_endpoint(..., receipts=...)`.
 
 With `arm.start_polling(PollingPlan(joint_state_hz=300))`, Lite disables unsolicited reports and targets 300 Hz complete Type2 state. The requested state rate also caps active Type24 report-OFF requests when no higher temperature rate is requested (maximum configuration: 500 Hz). A phased position write replaces only its own joint query. Missing Type2 replies do not create samples; following slots keep querying. For other position writes, reply credit requires an extra fresh Type2 sample beyond those owed to recent queries. Late ticks are skipped, and unsent queries do not accumulate. `stop_polling()` leaves unsolicited reports disabled after a report-OFF probe. The parameter bound is not a hardware throughput promise. Applications may deliberately use `gc.collect(); gc.freeze()` after initialization to reduce full-heap pauses, then unfreeze at shutdown and assess retained cyclic objects. SDK imports never change process-wide GC policy.

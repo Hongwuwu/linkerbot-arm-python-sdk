@@ -1,6 +1,6 @@
 # Enable feedback and SDK software stop
 
-A7, A7lite, P7 and H75 share these APIs:
+A7, A7lite, P7, H75 and H75 Pro share these APIs:
 
 ```python
 arm.enable()  # existing API; still returns None
@@ -16,8 +16,17 @@ print(arm.is_software_stopped())  # cache-only, current SDK session
 
 ## Enable confirmation
 
-The arm queries each drive after sending enable commands, with up to two
-100 ms reply waits per drive. A7/P7 perform readback outside the shared target
+H75 Pro uses a checked seven-axis sequence rather than the per-axis
+warning policy below. It holds measured position before release and verifies
+the enabled state again afterwards. A lock or disable budget of 150 ms or
+less is rejected before any brake write or change to stop state. After a
+possible partial write, stop retries the lock instead of treating it as confirmed.
+If `close()` fails to complete the lock/disable sequence, the device is
+retained only for another `close()`. Public control remains disconnected.
+Closing a read-only Pro connection issues no actuator writes.
+
+On A7, A7lite, P7 and H75, the SDK queries each drive after sending enable
+commands, with up to two 100 ms reply waits per drive. A7/P7 perform readback outside the shared target
 lock so an absent reply does not block healthy drives' idle heartbeats.
 Missing, invalid or explicitly disabled feedback produces
 a WARNING containing side, joint and CAN ID, then processing continues with
@@ -25,7 +34,7 @@ the remaining drives. Feedback failures do not roll back healthy drives, latch
 a software stop or change the return value. A return of None is not proof that
 all drives enabled: inspect `get_enable_state()` for measured results.
 
-H75 and A7lite also tolerate missing enable-state preflight replies and can
+A7, P7, H75 and A7lite also tolerate missing enable-state preflight replies and can
 complete a partially enabled group without disabling its active joints.
 Only confirmed-disabled drives may have their modes changed. An unconfirmed
 drive must report the selected mode before its enable command is sent; a
@@ -42,8 +51,22 @@ it is still enabled before releasing it. Missing position feedback leaves
 that axis pending. A new enable request, a
 disable or lock request, or an observed disabled reply invalidates the earlier
 release send record. Brake delivery is not physical brake-position feedback.
-A7 and P7 retain their existing reset/mode preparation, including P7's
-V2 Rest transition; enable() is not a general read-only operation.
+
+A7 and P7 read all seven drives before enabling. The scalar drives confirm
+PP using register 0x55; P7 J6 and J7 confirm P-T-M via read-only Flash index
+0x0B. An already enabled drive with the requested mode receives no reset,
+mode write or enable command. Only confirmed-disabled drives receive a reset:
+a P7 wrist reset enters Rest. On a hard enable error
+the SDK disables only drives attempted by this call that were initially
+disabled, then rechecks the group. It never guesses the previous state of an unresponsive
+drive. If the rollback is uncertain, the exception identifies affected motor
+IDs and chains the original failure. Verify and complete `disable()` before
+retrying enable. A software stop takes priority over rollback.
+
+On A7 and P7, `calibrate_zero()` reserves the same transition as `enable()`.
+The arm must be idle and a fresh read must show all seven drives disabled
+before any reset, zero or save command. A write error stops the sequence;
+earlier joints may already have saved their zeros.
 
 Failed actuator command delivery, connection loss, mode/configuration errors
 and reported drive faults still raise. Existing H75/A7lite rollback handling
@@ -56,10 +79,11 @@ nonfatal group policy belongs to arm.enable().
 
 `get_enable_state(refresh=True, timeout=1.0)` returns an immutable
 `ArmEnableState`, with immutable `JointEnableState` objects for each axis.
-`timeout` is a positive finite **per-joint reply budget**, not a total seven-axis
-deadline; physical-send and query-ownership waits may add latency. Invalid
-arguments raise ValidationError. Status failures are represented per joint,
-allowing later drives to be queried. No enable, disable, target, mode, error
+On A7/A7lite/P7/H75, `timeout` is a positive finite **per-joint reply budget**;
+physical-send and query-ownership waits may add latency. Status failures are
+represented per joint, allowing later drives to be queried. H75 Pro uses a
+single timeout for the group and returns unknown for all drives on a failed
+refresh. Invalid arguments raise ValidationError. No enable, disable, target, mode, error
 reset or stop-release writes are issued. Known closed, closing or faulted SDK
 connections return unknown without issuing requests.
 
@@ -67,6 +91,7 @@ connections return unknown without issuing requests.
 | --- | --- |
 | A7; P7 J1–J5 | 0x2B enable register (0 or 1) |
 | H75 | 0x2B enable register (0 or 1) |
+| H75 Pro | 0x2B enabled, 0x55 mode, 0xFF alarm; one timeout for the whole refresh |
 | A7lite | Fresh Type2/Type24 status from existing active reports or SDK polling (0 stopped / 2 enabled) |
 | P7 J6–J7 | FA state query with a fresh complete packed status frame (Rest / active) |
 
@@ -99,6 +124,37 @@ and `disconnected`. This is a snapshot: the SDK checks admission again when
 you submit a target. Target admission does not query the bus for a newer reply
 on every call. An enabled drive can still lack mode or brake confirmation.
 
+H75 Pro also reports `brake_release_unconfirmed` or `position_unconfirmed`
+when release or position-mode evidence is missing. An outstanding stop
+can leave `enabled=True` with `motion_blocked_by="stop_unconfirmed"` and
+`motion_ready=False`. If this persists after a stop timeout, call `disable()`
+and confirm success. Neither a later hold nor `resume()` resolves that gap.
+The C++ controller checks
+enable, mode and alarm freshness independently. Direct targets refresh only
+missing or expired registers on the selected joints (500 ms validity);
+a timeout or alarm prevents sending the target. Cache-only reads never poll.
+A non-position mode reply invalidates queued targets not yet claimed by the
+writer. MoveJ and MoveL spread the seven enable, seven alarm and seven mode
+reads over a 100 ms cycle. This adds 70 mode requests per second per arm,
+plus replies. If any of the three registers on an axis goes stale for three
+cycles, the controller stops the stream and requests a brake lock. A reported
+mode change invalidates unclaimed stream and hold targets, even if diagnostics
+owns the reader and the mode switches back. The observer is checked again
+before reporting trajectory completion. The SDK cannot detect
+changes that the drive never reports. Snapshot waits do not take the target
+admission lock.
+
+H75 Pro MoveJ plans at 40 Hz with 2% braking headroom to reduce the risk
+of a long gap on a late tick. This can add waypoints. The original plan is
+used for single-step moves or when extra samples would exceed the deadline
+or waypoint budget. Dispatch still checks the requested limits against
+actual elapsed time. If the next feasible dispatch would require more than
+another 12.5 ms, MoveJ can advance all axes together on the same line,
+without reaching the next planned point or exceeding one motor turn per step.
+The final goal and exact MoveL points are never adjusted. An unrecoverable
+miss stops the stream, requests brake locks and reports an error. The 25 ms
+nominal period is not a latency guarantee.
+
 ```python
 # J4 only, 0.15 radians. Other joint target caches stay unchanged.
 arm.set_joint_angles({4: 0.15})
@@ -113,13 +169,24 @@ the existing MIT APIs for A7lite MIT joints. `set_angles()` and
 
 ## SDK software stop
 
+On H75 Pro with all drives disabled after manual release, `stop()` preserves
+the release. `emergency_stop()` latches the stop and requests all seven brake
+locks instead of sending a position hold to disabled drives.
+With any drive enabled and brakes released, both stops require all seven
+drives enabled in the same position mode, no alarms and a fresh position
+for each axis. A failed check requests all seven brake locks and reports
+the failure instead of attempting an unverified hold. Lock transmission
+does not prove physical engagement. Calls still preparing the input mapping,
+kinematic model or trajectory when stopped cannot dispatch after a resume.
+
 `is_software_stopped()` reports only this SDK instance's motion admission latch.
 It performs no CAN I/O and does not claim to report a physical emergency-stop
 switch, a drive-side fault or verified physical standstill. `emergency_stop()`
 closes admission, cancels unstarted target and enable writes, and interrupts
 the remaining enable waits. A send the transport has already started can
 still finish. An unstarted hold expires at the stop's dispatch deadline.
-It attempts a measured-position hold for each known or possibly enabled axis.
+On the other arm models it attempts a measured-position hold for each known
+or possibly enabled axis.
 For an unknown mode, stale position or failed send it reports the affected
 joint or CAN ID and keeps the stop latched. It does not send disable commands
 because a reply or hold was unconfirmed.

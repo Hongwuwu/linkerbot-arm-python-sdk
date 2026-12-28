@@ -4,6 +4,13 @@
 
 SDK 需要 Python 3.10+、NumPy 1.24+、SciPy 1.10+、Pydantic 2.x，
 以及 `linkerbot-transport[can]`。A7、A7lite、P7、H75 构造时均需要 Pinocchio。
+H75 Pro 读取原始位置和诊断时无需 Pinocchio，首次使用运动学时才加载。原版 2.0.0
+不含 Pro 支持，使用 Pro 时请同时安装带该功能的 Arm 和 Transport 包。
+同版本号的开发包也可能来自不同构建。若提示 `native H75 Pro control revision 2`，
+请安装同一批构建的两个 wheel；这里的修订号指原生控制能力，不是 pip 版本号。
+A7 Lite 需要包含 `mit_axis_limits` 和 `mit_axis` 的逐轴编解码扩展。缺少这项能力时，
+SDK 会在连接 A7 Lite 前提示更新配套 Transport，不会套用腕关节量程，也不影响
+其他型号的导入。已安装同版本旧开发包时，请在新虚拟环境中安装同批 wheel。
 这些是通用 SDK 的最低依赖；当前运动学验证基线为 Pinocchio 4.1.0。
 
 ## 独立 Python 环境
@@ -25,10 +32,10 @@ source .venv/bin/activate
 python -m pip install "linkerbot-arm[kinetix]"
 ```
 
-从本地文件安装 2.0.0 时，将配套的 Arm 和 Transport wheel 放在 `./wheels`，改用：
+从本地文件安装 2.1.0 时，将配套的 Arm 和 Transport wheel 放在 `./wheels`，改用：
 
 ```bash
-python -m pip install --find-links ./wheels "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip install --find-links ./wheels "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
 ```
 
 `kinetix` extra 声明 `pin>=4.1.0`，Python 模块名为 `pinocchio`；它只负责 pip 安装依赖，
@@ -52,10 +59,10 @@ python -m pip install --find-links ./wheels -e ".[kinetix]"
 ```
 
 [requirements/transport.txt](../requirements/transport.txt) 供需要单独安装 Transport 的脚本使用，
-版本范围与项目依赖一致（`>=2.0.0,<3`）。无需强制重装或跳过依赖检查。
+版本范围与项目依赖一致（`>=2.1.0,<3`）。无需强制重装或跳过依赖检查。
 需要一并修改 C++ 时，先按配套 Transport 仓库的源码指南准备相同版本的原生依赖，
 再运行 `python -m pip install -e "../linkerbot-transport[can]" -e ".[kinetix]"`。
-不要混用 1.x 的 Transport 仓库或 wheel 与 2.x SDK。
+2.1 开发版不能复用 2.0.0 的 Transport 原生扩展。构建输入以配套的源码提交为准，不按跨仓同名标签推断兼容性。
 
 ## 检查安装
 
@@ -76,14 +83,16 @@ python -c "from linkerbot_arm.arm.kinetix import ArmKinetix; print(ArmKinetix.fr
 python -m pip check
 ```
 
-A7、A7lite、P7 和 H75 的左右 URDF 均随安装包提供，无需设置额外资源路径。
+A7、A7lite、P7、H75 和 H75 Pro 的左右 URDF 均随安装包提供，无需设置额外资源路径。
 完成安装后，按 [CAN 接口配置](zh/src/reference/can.md)连接硬件。
 内置 CAN 统一使用原生后端，无需额外配置。详见[通道与故障恢复](TRANSPORT.md)。
+
+开发者可用 `python -I tools/check_public_wheel.py ./wheels` 核对 Arm wheel 中的 Python 文件、类型标记和十份七轴 URDF。普通 CI 的打包检查不等于 Arm 运行验收。受信任的 Linux x64 构建使用六仓固定提交，在安装完整 wheel 后运行正解、Arm 离线套件和 H75 Pro／O6B 共线测试。测试无需连接实机。
 
 ## 与 hand SDK 共用环境
 
 Arm 和 Hand 共用 Transport，应一起升级到 2.x。可用
 `python -m pip install "linkerbot-arm[kinetix]" linkerbot-hand`。
-从本地安装 2.0.0 时，将配套的 Hand wheel 也放进 `./wheels`，在本地 wheel 安装命令末尾追加
-`"linkerbot-hand==2.0.0"`。
+从本地安装 2.1.0 时，将配套的 Hand wheel 也放进 `./wheels`，在本地 wheel 安装命令末尾追加
+`"linkerbot-hand==2.1.0"`。
 安装后运行 `python -m pip check`，并确认 `linkerbot_arm`、`linkerbot_hand` 都能导入。
