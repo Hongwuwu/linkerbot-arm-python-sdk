@@ -145,6 +145,7 @@ def test_pre_migration_api_snapshot_is_current() -> None:
                 "A7Motor": {
                     "_apply_initial_state",
                     "_apply_scalar_startup",
+                    "_read_position_mode",
                     "_query_enable_state",
                     "_write_enable",
                     "_consume_poll",
@@ -171,6 +172,7 @@ def test_pre_migration_api_snapshot_is_current() -> None:
                 "MotorV2": {
                     "_apply_startup_target",
                     "_apply_scalar_startup",
+                    "_read_position_mode",
                     "_query_enable_state",
                     "_write_enable",
                     "_poll_complete_state",

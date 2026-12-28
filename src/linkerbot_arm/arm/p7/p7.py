@@ -30,7 +30,11 @@ from linkerbot_arm.arm.common import ControlMode, Pose, State
 from linkerbot_arm.arm.common import _native_planning as native
 from linkerbot_arm.arm.common._discovery import initialize_scalar
 from linkerbot_arm.arm.common._joint_trajectory import plan_independent_joints
-from linkerbot_arm.arm.common._lifecycle import disable_position, enable_position
+from linkerbot_arm.arm.common._lifecycle import (
+    calibrate_position,
+    disable_position,
+    enable_position,
+)
 from linkerbot_arm.arm.common._linear_trajectory import check_line_rates, line_start
 from linkerbot_arm.arm.common._motion import (
     _point_target_interval,
@@ -556,9 +560,7 @@ class P7(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
             motor.set_velocity_ki(ki)
 
     def calibrate_zero(self) -> None:
-        self.reset_error()
-        for motor in self._motors:
-            motor.calibrate_zero()
+        calibrate_position(self)
 
     def forward_kinematics(self, angles: list[float]) -> Pose:
         return self._kx.forward_kinematics(angles)

@@ -135,6 +135,15 @@ def _validate_timeout(timeout):
 
 
 class _MotorEnableFeedback:
+    def _read_control_mode(self):
+        raw = self._read_position_mode()
+        for mode, code in self._position_modes.items():
+            if raw == code:
+                return mode
+        raise StateError(
+            f"Motor {self._id} reports mode {raw}; disable before changing control mode"
+        )
+
     def _init_enable_feedback(self):
         self._enable_feedback: JointEnableState | None = None
         self._enable_pending = False

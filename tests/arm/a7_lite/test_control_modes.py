@@ -106,9 +106,9 @@ def enable_in_modes(arm, dispatcher, modes):
 @pytest.mark.parametrize(
     "values,arbitration_id,payload",
     [
-        ((-12.57, -33.0, 0.0, 0.0, -14.0), 0x0100003D, "0000000000000000"),
-        ((12.57, 33.0, 500.0, 5.0, 14.0), 0x01FFFF3D, "ffffffffffffffff"),
-        ((0.0, 0.0, 20.0, 1.0, 0.0), 0x017FFF3D, "7fff7fff0a3d3333"),
+        ((-12.57, -20.0, 0.0, 0.0, -60.0), 0x0100003D, "0000000000000000"),
+        ((12.57, 20.0, 5000.0, 100.0, 60.0), 0x01FFFF3D, "ffffffffffffffff"),
+        ((0.0, 0.0, 20.0, 1.0, 0.0), 0x017FFF3D, "7fff7fff0106028f"),
     ],
 )
 def test_mit_protocol_golden_frames(device, values, arbitration_id, payload):

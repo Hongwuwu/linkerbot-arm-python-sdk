@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-28
+
+### Added
+
+- Add `H75Pro` for left and right arms, with both URDFs, seven-axis feedback, diagnostics, brake control, alarm reset, MoveJ and MoveL. CSP is the default; use `enable(mode=ControlMode.PP)` for drive-side profiles.
+- Add H75 Pro drive-zero calibration with readback. A successful `calibrate_zero()` clears the session's software offsets and keeps its gear ratios. Use `home()` to move to zero instead.
+
+### Changed
+
+- Verify PP and P-T-M mode readback before enabling A7 and P7 axes. Skip drives already active in the requested mode. Require confirmed disable before drive zeroing.
+- H75 Pro checks all axes before holding and stops on transient mode changes, including during concurrent diagnostics. A stop invalidates pending targets even after `resume()`. If a stop remains unconfirmed, check for `stop_unconfirmed` and confirm `disable()` before resuming.
+- H75 Pro respects URDF speed limits when retiming MoveJ, counts admission and status checks toward target age, and raises `TimeoutError` when planning exceeds its deadline.
+
+### Fixed
+
+- Use the correct A7lite per-axis MIT ranges for single-joint holds and batch commands. Type 24 reports for another master update measurements without overwriting drive status.
+- On a hard enable failure, roll back only newly attempted drives and report unconfirmed recovery. Preserve asynchronous motion failures after close.
+
+### Migration
+
+- Install the full `linkerbot-transport[can]>=2.1.0,<3` wheel. The existing `linkerbot-arm[kinetix]` install command includes Transport and Pinocchio.
+- Discovery cannot distinguish H75 Pro from H75 and still opens H75 by default. For a known Pro, use `H75Pro(candidate.side, candidate.channel)` explicitly. All seven joints use drive zero by default; pass `motor_zero_turns` if the installation needs software offsets.
+
 ## [2.0.0] - 2026-12-26
 
 ### Changed

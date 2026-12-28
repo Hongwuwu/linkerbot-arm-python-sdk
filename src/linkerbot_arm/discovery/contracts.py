@@ -100,7 +100,10 @@ class DiscoveryCandidate:
         world_frame: Literal["urdf", "maestro"] = "urdf",
         tcp_offset: list[float] | None = None,
     ) -> A7 | A7lite | P7 | H75:
-        """Construct the existing SDK arm and run its normal initialization."""
+        """Construct the detected arm. H75-family replies always select H75.
+
+        For a known Pro, construct H75Pro(candidate.side, candidate.channel) explicitly.
+        """
         if not self.verified:
             raise DiscoveryError(f"cannot connect an unverified arm: {self!r}")
         from linkerbot_arm import arm

@@ -98,6 +98,12 @@ class DeviceBus:
                 )
         elif data == b"\x55" and mid not in self.missing_mode:
             self.reply(mid, bytes([0x55, self.modes[mid]]))
+        elif 0x600 <= mid < 0x700 and data == b"\x67\x0b" + bytes(4) + b"\x04\x76":
+            motor = mid - 0x600
+            if motor not in self.missing_mode:
+                self.reply(
+                    mid, struct.pack("<BBIBB", motor, 0x0B, self.modes[motor], 0, 0xFF)
+                )
         elif data == b"\xff" * 7 + b"\xfa":
             if not self.drops(mid):
                 self.reply(
@@ -162,6 +168,10 @@ def device(request):
         motor._feedback = JointFeedback(0, 0, 0, stamp, stamp, stamp)
         if isinstance(motor, A7liteMotor):
             bus.modes[motor._id] = 1
+        elif isinstance(motor, A7Motor):
+            bus.modes[motor._id] = 5
+        elif isinstance(motor, MotorV2):
+            bus.modes[motor._id] = 2
         if isinstance(motor, H75Motor):
             motor._consume_poll(SensorType.POSITION, bytes(4))
     yield arm, bus
@@ -247,6 +257,74 @@ def test_send_failure_still_raises(device):
         arm.enable()
 
 
+@pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
+@pytest.mark.parametrize("failed", range(61, 68))
+def test_hard_enable_failure_restores_only_new_axes(device, failed):
+    arm, bus = device
+    active = 67 if failed != 67 else 61
+    bus.enabled[active] = True
+    bus.fail_enable = failed
+    with pytest.raises(CANError, match="physical send"):
+        arm.enable()
+    assert {mid for mid, enabled in bus.enabled.items() if enabled} == {active}
+    assert not any(
+        msg.arbitration_id == active
+        and bytes(msg.data) in (b"\x2a\x00", b"\xff" * 7 + b"\xfd")
+        for msg in bus.sent
+    )
+
+
+@pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
+def test_enable_rollback_retains_cause_and_requires_verified_disable(
+    device, monkeypatch
+):
+    arm, bus = device
+    bus.fail_enable = 63
+    send = bus.send
+
+    def fail_rollback(msg):
+        if msg.arbitration_id == 61 and bytes(msg.data) == b"\x2a\x00":
+            raise CANError("rollback write failed")
+        send(msg)
+
+    monkeypatch.setattr(bus, "send", fail_rollback)
+    with pytest.raises(StateError, match="rollback unconfirmed.*61") as exc:
+        arm.enable()
+    assert isinstance(exc.value.__cause__, CANError)
+    assert bus.enabled[61] and not bus.enabled[62]
+    with pytest.raises(StateError, match="disable"):
+        arm.enable()
+    monkeypatch.setattr(bus, "send", send)
+    bus.fail_enable = None
+    arm.disable()
+    assert drive_status(arm, bus).state == "disabled"
+    assert not arm._enable_rollback_pending
+
+
+@pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
+def test_calibration_requires_exclusive_confirmed_disable(device):
+    arm, bus = device
+    bus.enabled[67] = True
+    with pytest.raises(StateError, match="disabled"):
+        arm.calibrate_zero()
+    bus.enabled[67] = False
+    bus.missing.add(66)
+    with pytest.raises(StateError, match="disabled"):
+        arm.calibrate_zero()
+    bus.missing.clear()
+    with arm._enable_scope(), ThreadPoolExecutor(1) as pool:
+        with pytest.raises(StateError, match="in progress"):
+            pool.submit(arm.calibrate_zero).result(timeout=0.5)
+    assert all(bytes(m.data) in (b"\x2b", b"\xff" * 7 + b"\xfa") for m in bus.sent)
+    arm.calibrate_zero()
+    calibrated = [
+        m.arbitration_id
+        for m in bus.sent
+        if bytes(m.data) in (b"\x87", b"\xff" * 7 + b"\xfe")
+    ]
+    assert calibrated == list(range(61, 68))
+
+
 def test_stop_query_is_cache_only_and_enable_keeps_latch(device):
     arm, bus = device
     assert not arm.is_software_stopped() and not bus.sent
@@ -316,16 +394,16 @@ def test_unavailable_mode_does_not_reconfigure_an_unknown_drive(
     device, caplog, monkeypatch
 ):
     arm, bus = device
-    if not isinstance(arm, (H75, A7lite)):
-        pytest.skip("Only H75 and A7lite have drive-state preflight")
     bus.missing.add(63)
     motor = arm._motors[2]
     if isinstance(arm, H75):
         read = motor._read_enabled
         monkeypatch.setattr(motor, "_read_enabled", lambda: read(0.005))
         query_name = "_read_control_mode"
-    else:
+    elif isinstance(arm, A7lite):
         query_name = "_read_run_mode"
+    else:
+        query_name = "_read_position_mode"
 
     def no_mode():
         raise TimeoutError("mode reply missing")
@@ -536,16 +614,59 @@ def test_buffered_old_reply_cannot_satisfy_fresh_query(device, monkeypatch):
 
 def test_mode_preflight_rejects_active_mismatch_before_any_actuator_write(device):
     arm, bus = device
-    if not isinstance(arm, (H75, A7lite)):
-        pytest.skip("H75/A7lite mode admission")
     bus.enabled[67] = True
-    bus.modes[61] = bus.modes[67] = 3 if isinstance(arm, H75) else 5
+    bus.modes[61] = bus.modes[67] = 5 if isinstance(arm, A7lite) else 3
     with pytest.raises(StateError, match="disable before changing control mode"):
         arm.enable()
     for message in bus.sent:
         data = bytes(message.data)
-        assert data in (b"\x2b", b"\x55") or message.arbitration_id >> 24 in (17, 24)
+        assert (
+            data in (b"\x2b", b"\x55", b"\xff" * 7 + b"\xfa")
+            or message.arbitration_id >> 24 in (17, 24)
+            or (message.arbitration_id == 0x600 + 67 and data[6] == 4)
+        )
     assert bus.enabled[67] and not bus.enabled[61]
+
+
+@pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
+def test_enable_does_not_reset_rewrite_or_reenable_a_matching_live_axis(device):
+    arm, bus = device
+    bus.enabled[61] = True
+    arm.enable()
+    assert [bytes(m.data) for m in bus.sent if m.arbitration_id == 61] == [
+        b"\x2b",
+        b"\x55",
+    ]
+    assert arm.get_enable_state().joints[0].motion_ready
+    arm.set_joint_angles({1: 0.02})
+    assert bus.sent[-1].arbitration_id == 61 and is_position(bus.sent[-1])
+
+
+@pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
+@pytest.mark.parametrize("active", [False, True])
+def test_enable_never_authorizes_a_drive_in_current_mode(device, active, monkeypatch):
+    arm, bus = device
+    bus.modes[61] = 1
+    bus.enabled[61] = active
+    send = bus.send
+
+    def ignore_mode(msg):
+        if msg.arbitration_id == 61 and msg.data[0] == 7:
+            bus.sent.append(msg)
+            return
+        send(msg)
+
+    monkeypatch.setattr(bus, "send", ignore_mode)
+    with pytest.raises(StateError, match="Motor 61"):
+        arm.enable()
+    assert bus.enabled[61] is active and bus.modes[61] == 1
+    assert (
+        arm._joint_mode(0) is None and not arm.get_enable_state().joints[0].motion_ready
+    )
+    with pytest.raises(StateError):
+        arm.set_joint_angles({1: 0.04})
+    assert not any(is_position(m) for m in bus.sent)
+    assert sum(m.data[0] == 7 for m in bus.sent) == int(not active)
 
 
 @pytest.mark.parametrize("device", [A7, P7], indirect=True, ids=["A7", "P7"])
@@ -573,13 +694,18 @@ def test_confirmation_wait_does_not_block_healthy_heartbeat(device):
 
         def deliver(self, message):
             DeviceBus.send(self, message)
-            if message.arbitration_id == 63 and bytes(message.data) == b"\x2b":
+            if (
+                self.enabled[63]
+                and message.arbitration_id == 63
+                and bytes(message.data) == b"\x2b"
+            ):
                 self.waiting.set()
             return SendReceipt.completed()
 
     arm, old_bus = device
     bus = QueuedBus()
     bus.callbacks = old_bus.callbacks
+    bus.modes = old_bus.modes
     bus.drop_enabled.add(63)
     arm._can_dispatcher = bus
     for motor in arm._motors:
@@ -719,7 +845,6 @@ def test_enable_while_stopped_skips_axis_without_position_feedback(device, monke
     assert not any(m.arbitration_id & 0xFF == 63 and is_position(m) for m in bus.sent)
 
 
-@pytest.mark.parametrize("device", [A7lite, H75], indirect=True, ids=["A7lite", "H75"])
 def test_enabled_axis_with_missing_mode_is_not_assumed_ready(device, monkeypatch):
     arm, bus = device
     if isinstance(arm, H75):
@@ -882,6 +1007,7 @@ def test_stop_cancels_unstarted_enable_without_cancelling_other_work(
     arm, old_bus = device
     bus = BlockedBus()
     bus.callbacks = old_bus.callbacks
+    bus.modes = old_bus.modes
     arm._can_dispatcher = bus
     for motor in arm._motors:
         motor._dispatcher = bus

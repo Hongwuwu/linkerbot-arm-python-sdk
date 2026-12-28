@@ -141,7 +141,7 @@ def test_all_original_signatures(relative, record):
                 **signature,
                 "args": signature["args"].replace(
                     "Literal['a7_lite', 'a7', 'p7']",
-                    "Literal['a7_lite', 'a7', 'p7', 'h75']",
+                    "Literal['a7_lite', 'a7', 'p7', 'h75', 'h75_pro']",
                 ),
             }
 
@@ -232,6 +232,42 @@ assert not any(n in linkerbot_arm.__all__ for n in ('L6', 'L30', 'O6'))
 """,
         ],
         check=True,
+    )
+
+
+def test_legacy_transport_only_blocks_lite_before_io():
+    # Import the SDK from scratch so eager imports of all models are exercised.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from linkerbot_transport import _native
+if hasattr(_native.arm_protocol, 'mit_axis_limits'):
+    del _native.arm_protocol.mit_axis_limits
+
+from linkerbot_arm import A7, A7lite, P7, H75, H75Pro, StateError
+from linkerbot_arm.arm.a7_lite.consts import MIT_AXIS_LIMITS
+from linkerbot_arm.arm.a7_lite.motor import A7liteMotor
+assert not MIT_AXIS_LIMITS
+case = TestCase()
+with patch('linkerbot_arm._transport.can.CANTransport') as transport:
+    with case.assertRaisesRegex(StateError, 'mit_axis_limits.*linkerbot-transport'):
+        A7lite('left', 'legacy', 'virtual')
+    from linkerbot_arm._transport.can import ManagedCANDispatcher
+    with case.assertRaisesRegex(StateError, 'mit_axis_limits'):
+        ManagedCANDispatcher('legacy', 'virtual', 'a7lite', 'left')
+    transport.assert_not_called()
+dispatcher = Mock()
+with case.assertRaisesRegex(StateError, 'mit_axis_limits'):
+    A7liteMotor(51, dispatcher)
+dispatcher.subscribe.assert_not_called()
+""",
+        ],
+        check=True,
+        timeout=20,
     )
 
 

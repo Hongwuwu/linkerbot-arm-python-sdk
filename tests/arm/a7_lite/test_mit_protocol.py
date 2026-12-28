@@ -11,14 +11,10 @@ import pytest
 
 from linkerbot_arm.arm.a7_lite.a7_lite import A7lite
 from linkerbot_arm.arm.a7_lite.consts import (
-    MIT_KD_MAX,
-    MIT_KP_MAX,
     MIT_P_MAX,
     MIT_P_MIN,
     MIT_T_MAX,
     MIT_T_MIN,
-    MIT_V_MAX,
-    MIT_V_MIN,
 )
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor, CommType, float_to_uint
 from linkerbot_arm.arm.common import ControlMode
@@ -78,13 +74,13 @@ class TestSetMitFrame:
         motor_id = msg.arbitration_id & 0xFF
         assert comm_type == CommType.Type1
         assert motor_id == 51
-        assert torque_u == float_to_uint(torque, MIT_T_MIN, MIT_T_MAX, 16)
+        assert torque_u == float_to_uint(torque, -60.0, 60.0, 16)
 
         p_u, v_u, kp_u, kd_u = struct.unpack(">HHHH", bytes(msg.data))
         assert p_u == float_to_uint(position, MIT_P_MIN, MIT_P_MAX, 16)
-        assert v_u == float_to_uint(velocity, MIT_V_MIN, MIT_V_MAX, 16)
-        assert kp_u == float_to_uint(kp, 0.0, MIT_KP_MAX, 16)
-        assert kd_u == float_to_uint(kd, 0.0, MIT_KD_MAX, 16)
+        assert v_u == float_to_uint(velocity, -20.0, 20.0, 16)
+        assert kp_u == float_to_uint(kp, 0.0, 5000.0, 16)
+        assert kd_u == float_to_uint(kd, 0.0, 100.0, 16)
 
     def test_nonzero_torque_in_can_id(self) -> None:
         dispatcher = _FakeDispatcher()
@@ -93,7 +89,7 @@ class TestSetMitFrame:
 
         msg = dispatcher.sent[-1]
         torque_u = (msg.arbitration_id >> 8) & 0xFFFF
-        assert torque_u == float_to_uint(3.5, MIT_T_MIN, MIT_T_MAX, 16)
+        assert torque_u == float_to_uint(3.5, -60.0, 60.0, 16)
         assert (msg.arbitration_id & 0xFF) == 61
 
 
@@ -226,7 +222,7 @@ class TestStreamJointTargetsBatchValidate:
         arm, dispatcher = self._make_arm(modes)
 
         kps = [20.0] * 7
-        kps[6] = MIT_KP_MAX + 1.0
+        kps[6] = 501.0  # J7 is RS00
 
         with pytest.raises(ValidationError, match=r"Joint 6 MIT kp"):
             arm.stream_joint_targets(
@@ -242,7 +238,7 @@ class TestStreamJointTargetsBatchValidate:
         arm, dispatcher = self._make_arm([ControlMode.MIT] * 7)
 
         kps = [20.0] * 7
-        kps[6] = MIT_KP_MAX + 1.0
+        kps[6] = 501.0  # J7 is RS00
 
         with pytest.raises(ValidationError, match=r"Joint 6 MIT kp"):
             arm.stream_joint_targets(

@@ -33,13 +33,17 @@ with A7lite(
 
 安装方法见[安装与环境配置](../../../../INSTALLATION.md)。
 
+所有控制模式都要解码关节反馈，因此需要配套的 Transport 原生扩展。部分旧版 2.1.0 wheel 缺少 `arm_protocol.mit_axis_limits` 或 `mit_axis`；此时 `A7lite` 在打开 CAN 前、独立 `A7liteMotor` 在订阅前抛出 `StateError`。请安装与当前 Arm SDK 配套的 Transport wheel。其他型号不依赖这张量程表。
+
+整臂连接下的单轴 MIT、急停保位和七轴批量目标都用同一套关节映射。脱离整臂路由、只传电机 ID 的独立电机调用按标准 ID 解释（右 51–57，左 61–67）。
+
 > **Windows 用户**：Pinocchio 不支持 pip 安装，请使用 `conda install pinocchio -c conda-forge`。
 
 **异常：**
 
 - `ImportError`: 未安装 `kinetix` 可选依赖（Pinocchio）
 - `ValueError`: `side` 或 `world_frame` 参数非法
-- `StateError`: 电机未响应 CAN 总线 / 上报数据超时
+- `StateError`: 缺少逐轴量程支持、电机未响应 CAN 总线或上报数据超时
 
 > **URDF 文件路径**：`src/linkerbot_arm/arm/kinetix/urdf/a7_lite__left.urdf` 和 `a7_lite__right.urdf`
 
@@ -184,6 +188,23 @@ from linkerbot_arm import ControlMode
 
 ### MIT / 运控模式用法
 
+私有扩展帧的速度、力矩和增益按关节模组编解码。以下是字段量程，实际运行参数需按负载、机械限位和驱动能力单独确认。
+
+| 关节 | 模组 | 速度 (rad/s) | 力矩 (N·m) | Kp | Kd |
+| --- | --- | --- | --- | --- | --- |
+| J1、J2 | RS03 | ±20 | ±60 | 0–5000 | 0–100 |
+| J3 | RS02 | ±44 | ±17 | 0–500 | 0–5 |
+| J4 | RS06 | ±50 | ±36 | 0–5000 | 0–100 |
+| J5–J7 | RS00 | ±33 | ±14 | 0–500 | 0–5 |
+
+适用于使用 ±12.57 rad 位置量程的上述配置。使用其他模组或旧位置量程的设备，需要先核实驱动与协议。
+
+Python 可从 `linkerbot_arm.arm.a7_lite.consts` 导入 `MIT_AXIS_LIMITS`，按 J1–J7 取位置、速度、Kp、Kd 和力矩范围。旧扩展缺少逐轴量程时该常量为空元组，SDK 不会回退到统一量程。
+
+Type 2 和 Type 24 反馈使用同一套逐轴量程。`00 C4 56` 开头的 Type 2 版本回复不更新关节状态，也不计作位置回复。发给其他主站的 Type 24 只更新测量值，不改变使能、故障状态，也不计作 Type 2 查询回复。
+
+升级后请重新核对曾基于旧读数标定的配置，旧 SDK 已解码数据与新反馈应按采集时的版本区分。下面的增益仅用于展示接口。
+
 ```python
 from linkerbot_arm import A7lite, ControlMode, PollingPlan
 
@@ -197,9 +218,9 @@ with A7lite(side="left", interface_name="can0") as arm:
     arm.set_mits(
         positions=q,
         velocities=[0.0] * 7,
-        kps=[20.0] * 7,   # [0, 500]
-        kds=[1.0] * 7,    # [0, 5]
-        torques=[0.0] * 7,  # [-14, 14] N·m
+        kps=[20.0] * 7,
+        kds=[1.0] * 7,
+        torques=[0.0] * 7,
     )
 ```
 

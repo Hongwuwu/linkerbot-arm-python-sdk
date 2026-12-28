@@ -109,6 +109,8 @@ def _publish_packed(motor, identifier, received, payload):
 
 
 class A7Motor(_MotorEnableFeedback):
+    _position_modes = _CONTROL_MODE_MAP
+
     def __init__(self, id: int, dispatcher: CANMessageDispatcher) -> None:
         self._feedback = JointFeedback()
         self._snapshot_received = None
@@ -327,6 +329,9 @@ class A7Motor(_MotorEnableFeedback):
 
     def _save_params(self) -> None:
         protocol.maintain(self, "a7", protocol.Maintenance.SAVE, self._send_checked)
+
+    def _read_position_mode(self) -> int:
+        return self._read_register(InternalSensorType.CONTROL_MODE, 0.1)[0]
 
     def set_control_mode(self, mode: ControlMode) -> None:
         mode_byte = _CONTROL_MODE_MAP[mode]

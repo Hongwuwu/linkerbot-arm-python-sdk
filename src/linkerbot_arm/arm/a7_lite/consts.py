@@ -22,7 +22,10 @@ DEFAULT_ACCELERATION = 10.0
     MOVE_L_DEFAULT_ANGULAR_ACCELERATION,
 ) = _planning.line_defaults
 
-# A7 Lite extended-frame MIT / 运控 mode packing ranges (comm type 1)
+# Older Transport wheels can still serve other models. Never infer a fallback
+# table from the legacy scalars: A7 Lite requires the native J1..J7 codec.
+MIT_AXIS_LIMITS = tuple(tuple(axis) for axis in getattr(_wire, "mit_axis_limits", ()))
+# Preserve the legacy RS00 scalars for old importers, never for encoding.
 (
     (MIT_P_MIN, MIT_P_MAX),
     (MIT_V_MIN, MIT_V_MAX),

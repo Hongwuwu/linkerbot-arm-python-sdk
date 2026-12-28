@@ -106,6 +106,8 @@ class ManagedCANDispatcher(TargetQueueMixin):
         self._axis_drives = tuple(
             drive for _, drive in protocol.native.joints(model, side)
         )
+        if "a7lite" in self._axis_drives:
+            protocol.require_lite_codec()
         if backend == "socketcan":
             self.SEND_INTERVAL_S = min(self.SEND_INTERVAL_S, period)
         self._init_target_queue()

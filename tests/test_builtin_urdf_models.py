@@ -58,7 +58,7 @@ def serial_chain(tree):
     return chain
 
 
-@pytest.mark.parametrize("model", ["h75", "a7_lite", "p7"])
+@pytest.mark.parametrize("model", ["h75", "h75_pro", "a7_lite", "p7"])
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_builtin_serial_model_is_well_formed(model, side):
     tree = ET.parse(builtin_path(model, side)).getroot()
@@ -231,7 +231,7 @@ def test_h75_fk_and_jacobian_match_calibrated_dual_cad(
         np.testing.assert_allclose(numerical, expected_jacobian, atol=2e-9)
 
 
-@pytest.mark.parametrize("model", ["a7", "a7_lite", "p7", "h75"])
+@pytest.mark.parametrize("model", ["a7", "a7_lite", "p7", "h75", "h75_pro"])
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("world_frame", ["urdf", "maestro"])
 def test_builtin_fk_matches_xml_and_ik_reaches_a_perturbed_target(

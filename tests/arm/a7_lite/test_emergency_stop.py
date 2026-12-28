@@ -13,11 +13,8 @@ from linkerbot_arm.arm.a7_lite.a7_lite import A7lite
 from linkerbot_arm.arm.a7_lite.consts import (
     MIT_HOLD_KD,
     MIT_HOLD_KP,
-    MIT_KP_MAX,
     MIT_P_MAX,
     MIT_P_MIN,
-    MIT_T_MAX,
-    MIT_T_MIN,
 )
 from linkerbot_arm.arm.a7_lite.motor import A7liteMotor, CommType, float_to_uint
 from linkerbot_arm.arm.common import ControlMode
@@ -112,11 +109,12 @@ class TestEmergencyStopPerMode:
         for i, msg in enumerate(mit):
             assert (msg.arbitration_id & 0xFF) == 61 + i
             torque_u = (msg.arbitration_id >> 8) & 0xFFFF
-            assert torque_u == float_to_uint(0.0, MIT_T_MIN, MIT_T_MAX, 16)
+            assert torque_u == 32767
             _p_u, v_u, kp_u, kd_u = struct.unpack(">HHHH", bytes(msg.data))
-            assert v_u == float_to_uint(0.0, -33.0, 33.0, 16)
-            assert kp_u == float_to_uint(30.0, 0.0, MIT_KP_MAX, 16)
-            assert kd_u == float_to_uint(2.0, 0.0, 5.0, 16)
+            assert v_u == 32767
+            large = i in (0, 1, 3)
+            assert kp_u == float_to_uint(30.0, 0.0, 5000 if large else 500, 16)
+            assert kd_u == float_to_uint(2.0, 0.0, 100 if large else 5, 16)
             # hold at measured angle (0.1 * i)
             assert _p_u == float_to_uint(0.1 * i, MIT_P_MIN, MIT_P_MAX, 16)
 
@@ -166,8 +164,8 @@ class TestEmergencyStopPerMode:
 
         msg = _mit_frames(dispatcher.sent)[0]
         _p_u, _v_u, kp_u, kd_u = struct.unpack(">HHHH", bytes(msg.data))
-        assert kp_u == float_to_uint(MIT_HOLD_KP, 0.0, MIT_KP_MAX, 16)
-        assert kd_u == float_to_uint(MIT_HOLD_KD, 0.0, 5.0, 16)
+        assert kp_u == float_to_uint(MIT_HOLD_KP, 0.0, 5000, 16)
+        assert kd_u == float_to_uint(MIT_HOLD_KD, 0.0, 100, 16)
 
     def test_unset_modes_cannot_send_an_assumed_pp_hold(self) -> None:
         arm, dispatcher, _motors = _make_arm([ControlMode.PP] * 7)

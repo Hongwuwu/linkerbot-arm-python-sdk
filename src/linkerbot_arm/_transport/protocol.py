@@ -6,7 +6,7 @@ import can
 from linkerbot_transport import _native
 from linkerbot_transport.errors import ValidationError as TransportValidationError
 
-from linkerbot_arm.exceptions import ValidationError
+from linkerbot_arm.exceptions import StateError, ValidationError
 
 native = getattr(_native, "arm_protocol", None)
 lifecycle = getattr(_native, "arm_lifecycle", None)
@@ -80,8 +80,18 @@ if not (
     )
 ):
     raise ImportError(
-        "linkerbot-arm requires the full linkerbot-transport[can]>=2.0.0,<3 native SDK"
+        "linkerbot-arm requires the full linkerbot-transport[can]>=2.1.0,<3 native SDK"
     )
+
+
+def require_lite_codec() -> None:
+    if len(getattr(native, "mit_axis_limits", ())) != 7 or not hasattr(
+        native, "mit_axis"
+    ):
+        raise StateError(
+            "A7 Lite requires the per-axis MIT codec (mit_axis_limits and mit_axis). "
+            "Install the matching linkerbot-transport wheel for this linkerbot-arm build."
+        )
 
 
 def checked(encode, *args):

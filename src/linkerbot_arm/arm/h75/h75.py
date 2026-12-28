@@ -264,33 +264,6 @@ class H75(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
         )
         self._control_mode = mode
 
-    def _read_axis_mode(self, i, *, allow_timeout=False):
-        motor = self._motors[i]
-        try:
-            mode = motor._read_control_mode()
-        except TimeoutError as error:
-            self._verified_control_modes[i] = None
-            if not allow_timeout:
-                raise
-            _warn_enable(motor, error)
-            return None
-        except StateError:
-            self._verified_control_modes[i] = None
-            raise
-        self._verified_control_modes[i] = mode
-        return mode
-
-    def _write_axis_mode(self, i, mode, *, allow_timeout=False):
-        self._verified_control_modes[i] = None
-        motor = self._motors[i]
-        motor.set_control_mode(mode)
-        actual = self._read_axis_mode(i, allow_timeout=allow_timeout)
-        if actual is not None and actual != mode:
-            raise StateError(
-                f"Motor {motor._id} did not confirm control mode {mode.name}"
-            )
-        return actual is not None
-
     def enable(self) -> None:
         """Enable each drive; unconfirmed feedback warns without group rollback."""
         self._enable_checked()

@@ -1,6 +1,6 @@
 # 安装与首条反馈
 
-机械臂 SDK 提供 A7、A7 Lite、P7、H75 的七关节控制、状态读取和运动学接口。先完成环境安装与 CAN 连接，再选择对应型号；不要混用不同型号的构造类或关节限位。
+机械臂 SDK 提供 A7、A7 Lite、P7、H75、H75 Pro 的七关节控制、状态读取和运动学接口。先完成环境安装与 CAN 连接，再选择对应型号；不要混用不同型号的构造类或关节限位。
 
 ## 1. 安装 SDK
 
@@ -8,7 +8,7 @@
 
 ## 2. 连接设备
 
-四款机械臂均使用 1 Mbit/s 经典 CAN。先按[CAN 接口](reference/can.md)配置适配器、确认接口与左右臂，再读取首条反馈。例如 A7 左臂：
+五款机械臂均使用 1 Mbit/s 经典 CAN。先按[CAN 接口](reference/can.md)配置适配器、确认接口与左右臂，再读取首条反馈。例如 A7 左臂：
 
 ```python
 from linkerbot_arm import A7, PollingPlan
@@ -36,6 +36,7 @@ with A7(side="left", interface_name="can0") as arm:
 | [A7 Lite](reference/a7lite/README.md) | PP、MIT、CSP 与混合控制能力，按模式选择接口 |
 | [P7](reference/p7/README.md) | V1 / V2 混合关节，主机流式速度及加速度限幅 |
 | [H75](reference/h75/README.md) | IQ24 协议、抱闸及独立电流换算 |
+| [H75 Pro](reference/h75/README.md#h75-pro) | 显式使用 `H75Pro`，七轴抱闸与独立的左右臂 URDF；自动发现默认按 H75 处理 |
 
 ## 4. 补充说明
 

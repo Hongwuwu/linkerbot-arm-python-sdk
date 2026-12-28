@@ -245,7 +245,9 @@ def test_stop_polling_cancels_queued_reads_but_not_other_fifo(layout):
         assert task.begin(None, task.next_due) is None
         dispatcher._tx.drain()
         assert receipt.outcome is SendOutcome.FAILED
-        assert dispatcher.sent == [other]
+        # Transport snapshots mutable CAN frames when they enter the FIFO.
+        (sent,) = dispatcher.sent
+        assert sent.equals(other)
     finally:
         slots.close()
         dispatcher._tx.close()

@@ -293,13 +293,15 @@ def test_invalid_channel_filters_rejected(value):
         DiscoveryConfig(channels=value)
 
 
-def test_create_arm_uses_the_selected_endpoint(rig, monkeypatch):
+@pytest.mark.parametrize(("model", "arm_class"), [("p7", "P7"), ("h75", "H75")])
+def test_create_arm_uses_the_selected_endpoint(rig, monkeypatch, model, arm_class):
     import linkerbot_arm.arm
 
     register, _, _ = rig
-    register("can2", _joints("p7", "right"))
-    monkeypatch.setattr(linkerbot_arm.arm, "P7", lambda **kwargs: kwargs)
+    register("can2", _joints(model, "right"))
+    monkeypatch.setattr(linkerbot_arm.arm, arm_class, lambda **kwargs: kwargs)
     candidate = discover_arms().require_one()
+    assert candidate.model == model
     assert candidate.create_arm(world_frame="maestro") == {
         "side": "right",
         "interface_name": "can2",

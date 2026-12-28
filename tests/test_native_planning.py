@@ -10,6 +10,21 @@ from linkerbot_arm.arm.common import _native_planning as native
 from linkerbot_arm.arm.common._joint_trajectory import plan_synchronized_joints
 
 
+def test_ik_result_distinguishes_bad_input_from_nonconvergence():
+    pytest.importorskip("pinocchio")
+    from linkerbot_arm import ValidationError
+    from linkerbot_arm.arm.kinetix import ArmKinetix
+
+    arm = ArmKinetix.from_builtin("h75_pro", "left")
+    seed = [0.0] * 7
+    pose = arm.forward_kinematics(seed)
+    assert arm.inverse_kinematics_result(pose, seed).is_ok()
+    with pytest.raises(ValueError):
+        arm.inverse_kinematics_result(pose, seed[:-1])
+    with pytest.raises(ValidationError):
+        arm.inverse_kinematics_result(pose, seed, tolerance=math.nan)
+
+
 @pytest.mark.skipif(native.line_extent is None, reason="no native pose comparison")
 def test_models_share_cartesian_thresholds_and_wrap_angles():
     from linkerbot_arm import A7, H75, P7, A7lite, Pose
@@ -23,7 +38,7 @@ def test_models_share_cartesian_thresholds_and_wrap_angles():
 
 
 @pytest.mark.skipif(native.kinematics is None, reason="no Arm C++ Eigen kernel")
-@pytest.mark.parametrize("arm_type", ["a7", "a7_lite", "p7", "h75"])
+@pytest.mark.parametrize("arm_type", ["a7", "a7_lite", "p7", "h75", "h75_pro"])
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("world", ["urdf", "maestro"])
 def test_native_world_axes_preserve_calibrated_tcp(arm_type, side, world):

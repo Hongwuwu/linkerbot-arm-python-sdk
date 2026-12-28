@@ -702,14 +702,49 @@ class ArmMotionQueueMixin(_ArmEnableStateMixin):
         modes = getattr(self, "_control_modes", None)
         return modes[i] if modes is not None else getattr(self, "_control_mode", None)
 
-    def _configure_position_drives(self, mode):
-        modes = [self._joint_mode(i) for i in range(len(self._motors))]
-        self._verified_control_modes = modes
-        for i, motor in enumerate(self._motors):
-            modes[i] = None
-            motor.set_control_mode(mode)
-            modes[i] = mode
+    def _read_axis_mode(self, i, *, allow_timeout=False):
+        motor = self._motors[i]
+        self._verified_control_modes[i] = None
+        try:
+            mode = motor._read_control_mode()
+        except _CheckedSendTimeout:
+            raise
+        except TimeoutError as error:
+            if not allow_timeout:
+                raise
+            _warn_enable(motor, error)
+            return None
+        self._verified_control_modes[i] = mode
+        return mode
+
+    def _write_axis_mode(self, i, mode, *, allow_timeout=False):
+        self._verified_control_modes[i] = None
+        motor = self._motors[i]
+        motor.set_control_mode(mode)
+        actual = self._read_axis_mode(i, allow_timeout=allow_timeout)
+        if actual is not None and actual != mode:
+            raise StateError(
+                f"Motor {motor._id} did not confirm control mode {mode.name}"
+            )
+        return actual is not None
+
+    def _configure_position_drives(self, mode, *, enabled=None):
+        from linkerbot_arm.arm.common._lifecycle import prepare_enable
+
+        enabling = enabled is not None
+        if not enabling:
+            enabled = [j.enabled for j in self.get_enable_state(timeout=0.1).joints]
+        self._verified_control_modes = [None] * len(self._motors)
+        ready = prepare_enable(
+            self,
+            enabled,
+            [mode] * len(self._motors),
+            None,
+            lite=False,
+            enabling=enabling,
+        )
         self._control_mode = mode
+        return ready
 
     def _joint_motion_block(self, i, *, position=True):
         motor = self._motors[i]

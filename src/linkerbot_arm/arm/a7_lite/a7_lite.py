@@ -616,8 +616,8 @@ class A7lite(ArmMotionQueueMixin, CancellableHomeMixin, _ArmSnapshotMixin):
 
         Args:
             positions: Desired joint angles (rad), length 7.
-            kps: Position gains, each in ``[0, 500]``.
-            kds: Velocity gains, each in ``[0, 5]``.
+            kps: Position gains within MIT_AXIS_LIMITS for each joint.
+            kds: Velocity gains within MIT_AXIS_LIMITS for each joint.
             velocities: Desired joint velocities (rad/s); default all zeros.
             torques: Feed-forward torques (N·m); default all zeros.
             check_limits: If True, enforce URDF joint soft limits on

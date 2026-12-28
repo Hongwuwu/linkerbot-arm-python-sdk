@@ -66,8 +66,10 @@ class MotionTimer:
         # worker's resources or treating a timeout as completion.
         while not self._event.wait_released(0.05):
             pass
-        if report_error and self._worker_error is not None:
-            raise self._worker_error
+        failure = self._worker_error
+        if report_error and failure is not None:
+            error, original = failure
+            raise error.with_traceback(original)
 
     def start(self, duration: float) -> None:
         """Start or reset the motion timer.
@@ -242,7 +244,7 @@ class MotionTimer:
                     self._event.request_cancel()
             yield active
         except BaseException as error:
-            self._worker_error = error
+            self._worker_error = error, error.__traceback__
             raise
         finally:
             with self._lock:
